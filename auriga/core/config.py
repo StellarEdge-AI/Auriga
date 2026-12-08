@@ -801,6 +801,11 @@ class WallOssConfig(Section):
     # shadow, and the arm's executed rows of the first motion are shifted so that the policy's grasp row reaches that
     # point (capped at 10 cm; orientation and gripper unchanged).
     atom_grasp_snap: str = option('off', choices=('off', 'shadow', 'exec'))
+    # atom_grasp_snap: largest shift applied (metres), and the gate: shift only when the policy's predicted grasp row is
+    # already within this distance of the actor's point (0 = always). A/B 2026-12-09 (atom-bench coarse60, 119 pairs):
+    # shifts above about 2 cm lowered the first-grasp close rate (87% -> 77%), shifts below 2 cm did not.
+    atom_grasp_snap_max_shift_m: float = option(0.10, minimum=0.0, maximum=0.2)
+    atom_grasp_snap_near_m: float = option(0.0, minimum=0.0, maximum=0.5)
     shadow_grasp_seeds: int = option(2, minimum=1, maximum=4)
     # Two behaviours of the earlier harness (0a55aaf), the defaults with atom_level_updates = gripper (min motions 2,
     # hold steps 24; configs/atom-l1-single-motion.json selects 1 and 0). Other modes keep these defaults and their

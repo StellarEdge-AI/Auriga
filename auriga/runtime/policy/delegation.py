@@ -645,10 +645,16 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
             snap = None
             if snap_mode != "off" and grasp_points and motion_index == 0 and post_close is None and hold_start is None:
                 snap = []
+                near = float(getattr(settings, "atom_grasp_snap_near_m", 0.0))
                 for side, point in grasp_points.items():
-                    shifted, info = trajectory_fusion.snap_rows(prediction["actions"], rows, side, point)
-                    info["executed"] = snap_mode == "exec"
-                    if snap_mode == "exec":
+                    shifted, info = trajectory_fusion.snap_rows(
+                        prediction["actions"], rows, side, point,
+                        max_shift=float(getattr(settings, "atom_grasp_snap_max_shift_m", trajectory_fusion.SNAP_MAX_SHIFT_M)))
+                    # wall_oss.atom_grasp_snap_near_m: only when the predicted grasp row is already that close.
+                    gated = near > 0 and info["delta_norm_m"] > near
+                    info["gated_out"] = gated
+                    info["executed"] = snap_mode == "exec" and not gated
+                    if info["executed"]:
                         rows = shifted
                     snap.append(info)
             inferences.append(dict(index=index, sim_frame=prediction.get("sim_frame"),

@@ -230,3 +230,20 @@ class GraspSnapLoopCheck(DelegationFixture):
         from auriga.core.tool_errors import ToolInputError
         with self.assertRaises(ToolInputError):
             self.run_mode("off", left_grasp_point_m=[0.4, 0.2, 0.9])
+
+
+class GraspSnapGateCheck(GraspSnapLoopCheck):
+    def test_near_gate_and_cap(self):
+        point = [0.3 + 0.1501 + 0.02, 0.25, 0.9]
+        policy = MovingPolicy([])
+        harness, robot = self.harness(temporary(self), policy, wall_oss=dict(
+            GRIP, atom_l1_monitor_every_chunks=1, atom_grasp_snap="exec", atom_grasp_snap_near_m=0.01),
+            robot_class=CameraRobot)
+        from auriga.runtime.tools.builtins import create_registry
+        harness.tool_registry = create_registry((), runtime=harness)
+        harness.delegate_monitor = FakeMonitor(["takeover"])
+        self.delegate(harness, call="g1", sub_task=SUB, left_arm_motion=GRASP, left_grasp_point_m=point,
+                      next_motions=[dict(left_arm_motion=PLACE, **ends("open"))], **ends("close"))
+        _, robot_sh = self.run_mode("shadow", left_grasp_point_m=point)
+        # The predicted grasp row is far from the point: gated out, the policy rows are executed unchanged.
+        self.assertEqual(robot.received[0]["actions"], robot_sh.received[0]["actions"])
