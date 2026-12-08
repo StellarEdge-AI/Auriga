@@ -791,6 +791,11 @@ class WallOssConfig(Section):
     # receipt is the same in every mode.
     fusion_mode: str = option('off', choices=('off', 'shadow', 'exec'))
     fusion_brake_rows: int = option(4, minimum=1, maximum=8)
+    # adapter atom: shadow Atom inference before every actor BatchAction that closes an open gripper or opens a closed
+    # one (runtime/policy/shadow_grasp.py), with shadow_grasp_seeds samples, through a second policy client; nothing
+    # it predicts is executed and the actor sees nothing of it. Data for the stage-2 grasp refiner.
+    shadow_grasp: bool = option(False)
+    shadow_grasp_seeds: int = option(2, minimum=1, maximum=4)
     # Two behaviours of the earlier harness (0a55aaf), the defaults with atom_level_updates = gripper (min motions 2,
     # hold steps 24; configs/atom-l1-single-motion.json selects 1 and 0). Other modes keep these defaults and their
     # texts are those of a single motion.
@@ -1649,6 +1654,8 @@ class Config(Section):
             raise ConfigError('wall_oss_atom_l1_physical_close_check_requires_gate_atom_l1_v1_and_atom_level_updates_gripper')
         if (self.wall_oss.fusion_mode != 'off' or self.wall_oss.fusion_brake_rows != 4) and self.wall_oss.adapter != 'atom':
             raise ConfigError('wall_oss_fusion_requires_adapter_atom')
+        if (self.wall_oss.shadow_grasp or self.wall_oss.shadow_grasp_seeds != 2) and self.wall_oss.adapter != 'atom':
+            raise ConfigError('wall_oss_shadow_grasp_requires_adapter_atom')
         if not self.wall_oss.atom_l1_settle_within_chunk and (self.wall_oss.gate != 'atom_l1_v1'
                                                               or self.wall_oss.atom_level_updates != 'gripper'):
             raise ConfigError('wall_oss_atom_l1_settle_within_chunk_requires_gate_atom_l1_v1_and_atom_level_updates_gripper')
