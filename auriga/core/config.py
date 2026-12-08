@@ -784,6 +784,13 @@ class WallOssConfig(Section):
     # trigger in the last rows of a chunk is confirmed at the chunk's last executed row and the next motion starts at
     # the chunk end (earlier-harness timing), and an unconfirmed measured-jaw close is recorded but not deferred.
     atom_l1_settle_within_chunk: bool = option(True)
+    # adapter atom: trajectory fusion v0 (runtime/policy/trajectory_fusion.py). 'off' = nothing; 'shadow' = record a
+    # geometric summary of every executed chunk and the brake tail a hand-back would get, without executing it;
+    # 'exec' = as shadow, and the brake tail (fusion_brake_rows predicted rows re-timed to decelerate) is executed
+    # before the call returns after a supervisor verdict, the step budget or the last motion. The planner-facing
+    # receipt is the same in every mode.
+    fusion_mode: str = option('off', choices=('off', 'shadow', 'exec'))
+    fusion_brake_rows: int = option(4, minimum=1, maximum=8)
     # Two behaviours of the earlier harness (0a55aaf), the defaults with atom_level_updates = gripper (min motions 2,
     # hold steps 24; configs/atom-l1-single-motion.json selects 1 and 0). Other modes keep these defaults and their
     # texts are those of a single motion.
@@ -1640,6 +1647,8 @@ class Config(Section):
         if self.wall_oss.atom_l1_physical_close_check and (self.wall_oss.gate != 'atom_l1_v1'
                                                            or self.wall_oss.atom_level_updates != 'gripper'):
             raise ConfigError('wall_oss_atom_l1_physical_close_check_requires_gate_atom_l1_v1_and_atom_level_updates_gripper')
+        if (self.wall_oss.fusion_mode != 'off' or self.wall_oss.fusion_brake_rows != 4) and self.wall_oss.adapter != 'atom':
+            raise ConfigError('wall_oss_fusion_requires_adapter_atom')
         if not self.wall_oss.atom_l1_settle_within_chunk and (self.wall_oss.gate != 'atom_l1_v1'
                                                               or self.wall_oss.atom_level_updates != 'gripper'):
             raise ConfigError('wall_oss_atom_l1_settle_within_chunk_requires_gate_atom_l1_v1_and_atom_level_updates_gripper')

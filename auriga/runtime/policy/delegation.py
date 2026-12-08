@@ -31,7 +31,7 @@ from ...core.tool_output import StructuredText, ToolResponse, output_contract_er
 from ...cortex.context import atom_delegation_gate
 from ...cortex.context.delegation_gate import (atom_l1_monitor_every_chunks, call_budget, fixed_budget, level_fields,
                                                    motions_only, replan_steps, requires_instruction, supervised)
-from . import atom_levels
+from . import atom_levels, trajectory_fusion
 from .gripper_events import SIDES, GripperTracker, verify_physical_close
 from ...robot.model.arx_contract import EE_CHUNK_POSE_CONVENTION, FRAME_ID
 from .progress_monitor import GptProgressMonitor, SEQUENCE_HISTORY
@@ -479,6 +479,10 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
     settle_within_chunk = bool(getattr(settings, "atom_l1_settle_within_chunk", False))
     chunk_ids, inferences, observer_chunks = [], [], []
     steps, steps_known, last_row = 0, True, None
+    # wall_oss.fusion_mode (runtime/policy/trajectory_fusion.py): the last predicted chunk and its executed rows, for
+    # the brake tail at the hand-back; fusion records stay on the observer side.
+    fusion_mode = getattr(settings, "fusion_mode", "off") if atom else "off"
+    last_predicted, last_executed, fusion = None, 0, None
 
     def start_motion():
         """Begin item ``motion_index``: its declared end events and, for a hold item, the hold record."""
@@ -641,6 +645,9 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
                 steps_known = False
             if executed and executed > 0:
                 last_row = rows[min(executed, len(rows)) - 1]
+                if fusion_mode != "off":
+                    last_predicted, last_executed = prediction["actions"], min(executed, len(rows))
+                    inferences[-1]["fusion_chunk"] = trajectory_fusion.chunk_summary(rows[:last_executed])
             for side, counts in (receipt.get("ee_chunk_ik") or {}).items():
                 if side in ik and type(counts.get("failed_steps")) is int:
                     ik[side] += counts["failed_steps"]
@@ -789,6 +796,10 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
             if not sink:
                 stop = ("policy_input_unavailable", "chunk_returned_no_policy_capture")
                 break
+        if (last_predicted is not None and stop is not None
+                and trajectory_fusion.brake_applies(fusion_mode, stop[0])):
+            fusion = _fusion_brake(harness, settings, fusion_mode, delegation_id, last_predicted, last_executed,
+                                   stop[0], correlation)
         loop_ended = True
     finally:
         tail = None
@@ -842,7 +853,46 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
         receipt["holds_given"], receipt["holds_reached"] = sum(1 for hold in holds if hold), len(hold_log)
         receipt["holds"] = hold_log
     return receipt, dict(inferences=inferences, chunks=observer_chunks,
-                         policy_client=getattr(policy, "metadata", None), **({"tail_frames": tail} if tail else {}))
+                         policy_client=getattr(policy, "metadata", None), **({"tail_frames": tail} if tail else {}),
+                         **({"fusion": fusion} if fusion is not None else {}))
+
+
+def _fusion_brake(harness, settings, mode, delegation_id, predicted, executed, stop_reason, correlation):
+    """Brake tail at the hand-back (trajectory_fusion.brake_rows): recorded in shadow mode, executed in exec mode as one
+    more EEChunkAction through Harness.execute. Never changes the call's stop reason or receipt; the brake's native
+    steps are reported here and not counted as policy steps."""
+    rows, info = trajectory_fusion.brake_rows(predicted, executed, getattr(settings, "fusion_brake_rows", 4))
+    record = dict(mode=mode, stop_reason=stop_reason, executed_rows_of_last_chunk=executed, **info)
+    if rows is not None and mode == "exec":
+        native_remaining = harness.action_budget().get("native_steps_remaining")
+        if harness.episode_done.is_set():
+            record["skipped"] = "episode_ended"
+        elif native_remaining is not None and native_remaining < len(rows):
+            record["skipped"] = "native_budget"
+        elif harness.latest is None:
+            record["skipped"] = "current_observation_unavailable"
+        else:
+            action = dict(schema_version="0.1", **harness.identity, world_kind="observed", type="EEChunkAction",
+                          action_id=f"{delegation_id}-brake", based_on_observation_id=harness.latest["observation_id"],
+                          frame_id=FRAME_ID, pose_convention=EE_CHUNK_POSE_CONVENTION, actions=rows,
+                          timeout_s=settings.chunk_timeout_s, policy_capture=False,
+                          ik_failure_stop_steps=settings.ik_failure_stop_steps,
+                          policy_provenance=dict(delegation_id=delegation_id, generator="trajectory_fusion.brake",
+                                                 brake_rows=len(rows)))
+            try:
+                receipt = harness.execute(action, correlation)["receipt"]
+            except Exception as error:  # the hand-back proceeds; the failure is recorded
+                record.update(executed=False, error=str(error)[:300])
+            else:
+                record.update(executed=True, action_id=action["action_id"], status=receipt.get("status"),
+                              reason=receipt.get("reason"), executed_native_steps=receipt.get("executed_native_steps"))
+    elif rows is not None:
+        record["executed"] = False
+    if rows is not None:
+        record["rows"] = rows
+    harness.store.event("fusion.brake", dict(delegation_id=delegation_id, **{k: v for k, v in record.items() if k != "rows"}),
+                        correlation, source="policy_delegation")
+    return record
 
 
 def _explicit_recent(policy):
