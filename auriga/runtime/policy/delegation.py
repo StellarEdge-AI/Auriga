@@ -151,9 +151,32 @@ def _request(args, settings, native_remaining=None):
                 if error is not None:
                     raise ValueError(error)
             request["next_motions"] = following
+        points = _grasp_points(args, settings, request)
+        if points:
+            request["grasp_points"] = points
     elif any(args.get(name) is not None for name in atom_levels.FIELDS) or args.get("omit_global_task") is not None:
         raise ValueError("task_level_fields_unavailable_at_this_gate")
     return request
+
+
+def _grasp_points(args, settings, request):
+    """wall_oss.atom_grasp_snap != off: {side: [x, y, z]} from left_grasp_point_m / right_grasp_point_m, each only for an
+    arm whose first motion ends on close. Refused when the setting is off."""
+    given = {side: args.get(f"{side}_grasp_point_m") for side in ("left", "right")}
+    given = {side: value for side, value in given.items() if value is not None}
+    if not given:
+        return {}
+    if getattr(settings, "atom_grasp_snap", "off") == "off":
+        raise ValueError("grasp_point_unavailable_at_this_setting: leave left_grasp_point_m / right_grasp_point_m out")
+    points = {}
+    for side, value in given.items():
+        if (not isinstance(value, list) or len(value) != 3
+                or not all(isinstance(v, (int, float)) and not isinstance(v, bool) and abs(v) < 3 for v in value)):
+            raise ValueError(f"invalid_{side}_grasp_point_m: expected [x, y, z] in metres")
+        if request.get(f"{side}_arm_ends_on") != "close":
+            raise ValueError(f"invalid_{side}_grasp_point_m: only for an arm whose first motion ends on close")
+        points[side] = [float(v) for v in value]
+    return points
 
 
 def _stored(harness, delegation_id):
@@ -483,6 +506,9 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
     # the brake tail at the hand-back; fusion records stay on the observer side.
     fusion_mode = getattr(settings, "fusion_mode", "off") if atom else "off"
     last_predicted, last_executed, fusion = None, 0, None
+    # wall_oss.atom_grasp_snap: the actor's grasp centres for the first motion (public["grasp_points"]).
+    snap_mode = getattr(settings, "atom_grasp_snap", "off") if atom else "off"
+    grasp_points = public.get("grasp_points") or {}
 
     def start_motion():
         """Begin item ``motion_index``: its declared end events and, for a hold item, the hold record."""
@@ -616,6 +642,15 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
                     cut = min(event["settled_row"] + 1, len(rows))
                     rows = rows[:cut]
                     event = dict(event, motion=motion_index + 1)
+            snap = None
+            if snap_mode != "off" and grasp_points and motion_index == 0 and post_close is None and hold_start is None:
+                snap = []
+                for side, point in grasp_points.items():
+                    shifted, info = trajectory_fusion.snap_rows(prediction["actions"], rows, side, point)
+                    info["executed"] = snap_mode == "exec"
+                    if snap_mode == "exec":
+                        rows = shifted
+                    snap.append(info)
             inferences.append(dict(index=index, sim_frame=prediction.get("sim_frame"),
                 chunk_length=prediction.get("chunk_length"), executed_rows=len(rows),
                 inference_seconds=prediction.get("inference_seconds"),
@@ -623,7 +658,8 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
                 **{key: prediction[key] for key in ("atom_index", "recent_frame_ids", "long_term_frames", "step_ticks",
                                                     "long_term_max")
                    if key in prediction}, **({"gripper_event": event} if event is not None else {}),
-                **({"post_close": True} if post_close is not None else {})))
+                **({"post_close": True} if post_close is not None else {}),
+                **({"grasp_snap": snap} if snap else {})))
             prediction_ref = harness.store.put_artifact(canonical(dict(delegation_id=delegation_id,
                 inference_index=index, policy=policy_identity(settings), instruction=public["instruction"],
                 prediction=prediction)).encode(), "policy_prediction", "application/json", "observer")

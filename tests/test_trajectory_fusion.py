@@ -143,3 +143,90 @@ class FusionLoopCheck(DelegationFixture):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GraspSnapCheck(unittest.TestCase):
+    def rows(self, close_at=20, count=32):
+        out = moving(count=count)
+        for i, row in enumerate(out):
+            row["left_ee_joint_state"] = [1.0 if i < close_at else 0.5]
+        return out
+
+    def test_shift_reaches_the_grasp_point_at_the_close_row(self):
+        predicted = self.rows()
+        k = 20
+        pose = predicted[k]["left_ee_pose"]
+        # identity orientation: link6 is 0.1501 m behind the grasp centre along +x.
+        point = [pose[0] + tf.TCP_OFFSET_M + 0.03, pose[1] - 0.02, pose[2]]
+        shifted, info = tf.snap_rows(predicted, predicted[:24], "left", point)
+        self.assertEqual((info["k"], info["k_source"]), (20, "predicted_close"))
+        self.assertAlmostEqual(shifted[20]["left_ee_pose"][0], pose[0] + 0.03, places=9)
+        self.assertAlmostEqual(shifted[20]["left_ee_pose"][1], pose[1] - 0.02, places=9)
+        self.assertEqual(shifted[0]["left_ee_pose"], predicted[0]["left_ee_pose"])      # row 0 unchanged
+        self.assertAlmostEqual(shifted[10]["left_ee_pose"][0] - predicted[10]["left_ee_pose"][0], 0.015, places=9)
+        self.assertAlmostEqual(shifted[23]["left_ee_pose"][0] - predicted[23]["left_ee_pose"][0], 0.03, places=9)
+        # other arm, orientation and grippers untouched
+        for a, b in zip(shifted, predicted[:24]):
+            self.assertEqual(a["right_ee_pose"], b["right_ee_pose"])
+            self.assertEqual(a["left_ee_pose"][3:], b["left_ee_pose"][3:])
+            self.assertEqual(a["left_ee_joint_state"], b["left_ee_joint_state"])
+
+    def test_cap_and_no_close(self):
+        predicted = moving()
+        far = [5.0, 0.2, 0.9]
+        shifted, info = tf.snap_rows(predicted, predicted[:24], "left", [0.3 + 0.155 + 0.5, 0.2, 0.9])
+        self.assertEqual(info["k_source"], "last_row")
+        self.assertTrue(info["capped"])
+        self.assertAlmostEqual(math.sqrt(sum(v * v for v in info["applied_m"])), tf.SNAP_MAX_SHIFT_M, places=9)
+
+
+class GraspSnapConfigCheck(unittest.TestCase):
+    def test_config_and_schema(self):
+        from auriga.cortex.context import delegation_gate
+        from auriga.runtime.tools.definitions import public_definitions
+        Config.from_dict(dict(wall_oss=dict(GRIP, atom_grasp_snap="exec")))
+        with self.assertRaises(ConfigError):
+            Config.from_dict(dict(wall_oss=dict(adapter="atom", gate="atom_l1_v1", instruction_levels="model_choice",
+                                                atom_grasp_snap="shadow")))
+        for mode, present in (("off", False), ("shadow", True), ("exec", True)):
+            cfg = Config.from_dict(dict(features=dict(wall_oss=True),
+                                        wall_oss=dict(GRIP, server_url="ws://h:1", atom_grasp_snap=mode)))
+            s = cfg.wall_oss
+            item = {e["name"]: e for e in public_definitions(
+                wall_oss_gate=s.gate, wall_oss_call_budget=delegation_gate.published_budget(s),
+                wall_oss_monitor=(delegation_gate.monitor_steps(s), s.monitor_takeover_consecutive, s.call_budget_fraction),
+                wall_oss_atom=delegation_gate.atom_settings(s))}["robot_policy_delegate"]
+            self.assertEqual("left_grasp_point_m" in item["inputSchema"]["properties"], present, mode)
+
+
+class GraspSnapLoopCheck(DelegationFixture):
+    def run_mode(self, mode, **extra):
+        policy = MovingPolicy([])
+        harness, robot = self.harness(temporary(self), policy,
+                                      wall_oss=dict(GRIP, atom_l1_monitor_every_chunks=1, atom_grasp_snap=mode),
+                                      robot_class=CameraRobot)
+        from auriga.runtime.tools.builtins import create_registry
+        harness.tool_registry = create_registry((), runtime=harness)
+        harness.delegate_monitor = FakeMonitor(["takeover"])
+        response = self.delegate(harness, call="g1", sub_task=SUB, left_arm_motion=GRASP,
+                                 next_motions=[dict(left_arm_motion=PLACE, **ends("open"))], **ends("close"), **extra)
+        return response, robot
+
+    def test_exec_shifts_shadow_records(self):
+        point = [0.3 + 0.1501 + 0.02, 0.25, 0.9]
+        r_off, robot_off = self.run_mode("shadow")              # no point given: nothing
+        r_sh, robot_sh = self.run_mode("shadow", left_grasp_point_m=point)
+        r_ex, robot_ex = self.run_mode("exec", left_grasp_point_m=point)
+        self.assertTrue(r_ex.success, r_ex.data)
+        first_off, first_sh, first_ex = (r.received[0]["actions"] for r in (robot_off, robot_sh, robot_ex))
+        self.assertEqual(first_sh, first_off)                    # shadow executes the policy rows
+        self.assertNotEqual(first_ex, first_off)                 # exec shifts them
+        self.assertEqual(first_ex[0]["left_ee_pose"], first_off[0]["left_ee_pose"])
+        self.assertGreater(first_ex[-1]["left_ee_pose"][1], first_off[-1]["left_ee_pose"][1])
+        self.assertEqual([r["right_ee_pose"] for r in first_ex], [r["right_ee_pose"] for r in first_off])
+
+    def test_refused_when_off(self):
+        # Off: the field is not in the published schema, so the call is refused at validation.
+        from auriga.core.tool_errors import ToolInputError
+        with self.assertRaises(ToolInputError):
+            self.run_mode("off", left_grasp_point_m=[0.4, 0.2, 0.9])

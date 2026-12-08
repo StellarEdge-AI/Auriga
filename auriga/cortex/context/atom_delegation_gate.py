@@ -391,6 +391,11 @@ EXAMPLES_L1_GRIPPER = [dict(observation_id="obs_1", sub_task="<the step in progr
                                                left_arm_ends_on="open", right_arm_ends_on="none")],
                             subtask_note="<which motions these are and the expected end state>")]
 LEVEL_UPDATES_L1 = ("fixed", "gripper")
+# wall_oss.atom_grasp_snap != off: help of the optional left_grasp_point_m / right_grasp_point_m fields.
+GRASP_POINT_HELP = ("Optional, only when the {side} arm's first motion ends on 'close': the gripper centre point "
+                    "[x, y, z] in metres (env_origin) at which that gripper should close on the object, the same point "
+                    "you would give as grasp_position_m in robot_action. The policy's path is shifted by at most 10 cm "
+                    "so that it reaches this point; leave it out when you have no measured grasp point.")
 # wall_oss.atom_l1_post_close_steps > 0 (gripper only): the one sentence added after the motions_done sentence of the tool
 # description and of the startup guidance; with 0 both texts are unchanged.
 POST_CLOSE_L1 = ("When the last motion ends with a gripper closing, the policy keeps running for {post_close} more "

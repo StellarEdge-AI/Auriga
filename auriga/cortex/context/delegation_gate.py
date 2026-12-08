@@ -249,7 +249,9 @@ def atom_settings(settings):
             getattr(settings, "atom_global_task", "send"), getattr(settings, "atom_l1_use", "every"),
             getattr(settings, "atom_l1_post_close_steps", 0), getattr(settings, "atom_per_call_omit", True),
             getattr(settings, "atom_l1_min_motions", 1) if gripper else 1,
-            getattr(settings, "atom_l1_hold_steps", 0) if gripper else 0)
+            getattr(settings, "atom_l1_hold_steps", 0) if gripper else 0) + (
+        # wall_oss.atom_grasp_snap != off adds element 9 (the grasp point fields); absent otherwise.
+        (True,) if gripper and getattr(settings, "atom_grasp_snap", "off") != "off" else ())
 
 
 def developer_instructions(config):
@@ -268,7 +270,7 @@ def developer_instructions(config):
                                                         settings.monitor_takeover_consecutive,
                                                         settings.call_budget_fraction, atom_settings(settings)[1])
     if settings.gate == atom_delegation_gate.GATE_L1:
-        every, memory, updates, global_task, use, post_close, _, min_motions, hold = atom_settings(settings)
+        every, memory, updates, global_task, use, post_close, _, min_motions, hold = atom_settings(settings)[:9]
         return atom_delegation_gate.developer_text_l1(published_budget(settings), every,
                                                       settings.monitor_takeover_consecutive,
                                                       settings.call_budget_fraction, memory, global_task, use, updates,
