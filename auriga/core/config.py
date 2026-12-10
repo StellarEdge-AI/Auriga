@@ -794,6 +794,17 @@ class WallOssConfig(Section):
     # still: no arm motion, both end events none), after which it advances (trigger hold_elapsed) or, as the last item,
     # ends the call with motions_done; a supervisor done verdict during a hold is ignored. 0 = no hold items.
     atom_l1_hold_steps: int = option(24, minimum=0, maximum=2000)
+    # gate atom_l1_v1 with atom_level_updates = gripper, atom_l1_min_motions = 2, atom_l1_hold_steps > 0 and
+    # atom_l1_use not 'every' (automatic or suited), actor text only: true (default) = the actor hands over a
+    # manipulation step whole, as one ordered motion list of any kinds of motion per call, and the texts describe a
+    # policy that does no reasoning; false = the texts of atom_l1_use alone. No effect in any other mode or with an
+    # explicit atom_l1_use = every (cortex/context/delegation_gate.atom_l1_whole_step gives whether it is in force).
+    # The execution loop is the same either way.
+    atom_l1_whole_step: bool = option(True)
+    # atom_l1_whole_step in force, actor text only: true = the whole-step sentence on the steps the actor does itself
+    # keeps only a step whose course depends on reading, counting or comparing while it runs (without 'whose target must
+    # be computed or given as exact numbers'); false (default) = unchanged.
+    atom_l1_whole_step_narrow_own: bool = option(False)
     # gate atom_l1_v1: 'send' = the native task instruction is Atom's Global Task (L3); 'omit' = the policy reads only
     # the Sub Task (L2) and the Atom Task (L1): every request still carries the native text as its instruction (the
     # server requires one) plus omit_global_task, and the server leaves the Global Task line out of the prompt.
@@ -805,7 +816,9 @@ class WallOssConfig(Section):
     # gate atom_l1_v1, actor text only: 'every' = the actor plans and hands every simple arm motion to the policy;
     # 'suited' = the actor works with its own tools and hands over the motions the policy is suited to (loose end
     # tolerance), keeping motions that need a fit or an alignment. The call format (all task levels) is the same.
-    atom_l1_use: str = option('every', choices=('every', 'suited'))
+    # None = automatic: 'suited' while atom_l1_whole_step is in force (gripper mode defaults), 'every' otherwise; an
+    # explicit value always wins (cortex/context/delegation_gate.atom_l1_use gives the value in force).
+    atom_l1_use: str | None = option(None, choices=('every', 'suited'))
     # adapter 'atom': recent-frame wire mode ('auto' uses explicit_recent_v1 when advertised by hello_ack, 'explicit'
     # requires explicit_recent_v1 and fails fast if absent, 'strict' forces legacy strict mode).
     atom_recent_mode: str = option('auto', choices=('auto', 'explicit', 'strict'))
@@ -1629,8 +1642,8 @@ class Config(Section):
             raise ConfigError('wall_oss_atom_global_task_omit_requires_adapter_atom_and_gate_atom_l1_v1')
         if not self.wall_oss.atom_per_call_omit and (self.wall_oss.adapter != 'atom' or self.wall_oss.gate != 'atom_l1_v1'):
             raise ConfigError('wall_oss_atom_per_call_omit_false_requires_adapter_atom_and_gate_atom_l1_v1')
-        if self.wall_oss.atom_l1_use != 'every' and (self.wall_oss.adapter != 'atom'
-                                                     or self.wall_oss.gate != 'atom_l1_v1'):
+        if self.wall_oss.atom_l1_use == 'suited' and (self.wall_oss.adapter != 'atom'
+                                                      or self.wall_oss.gate != 'atom_l1_v1'):
             raise ConfigError('wall_oss_atom_l1_use_suited_requires_adapter_atom_and_gate_atom_l1_v1')
         if self.wall_oss.atom_l1_post_close_steps != 0 and (self.wall_oss.gate != 'atom_l1_v1'
                                                             or self.wall_oss.atom_level_updates != 'gripper'):
@@ -1649,6 +1662,13 @@ class Config(Section):
         if self.wall_oss.atom_l1_hold_steps != 0 and self.wall_oss.atom_l1_min_motions != 2:
             # A hold item stands in for the second motion of the two-motion rule (as in the earlier harness).
             raise ConfigError('wall_oss_atom_l1_hold_steps_requires_atom_l1_min_motions_2')
+        if self.wall_oss.atom_l1_whole_step_narrow_own and not (
+                self.wall_oss.atom_l1_whole_step and self.wall_oss.adapter == 'atom'
+                and self.wall_oss.gate == 'atom_l1_v1' and self.wall_oss.atom_level_updates == 'gripper'
+                and self.wall_oss.atom_l1_min_motions == 2 and self.wall_oss.atom_l1_hold_steps > 0
+                and self.wall_oss.atom_l1_use != 'every'):
+            # The same condition as cortex/context/delegation_gate.atom_l1_whole_step.
+            raise ConfigError('wall_oss_atom_l1_whole_step_narrow_own_requires_atom_l1_whole_step')
         if self.wall_oss.atom_long_term_max is not None and self.wall_oss.adapter != 'atom':
             raise ConfigError('wall_oss_atom_long_term_max_requires_adapter_atom')
         if self.wall_oss.adapter != 'atom' and (self.wall_oss.gate in ('atom_levels_v1', 'atom_l3l2_v1', 'atom_l1_v1')

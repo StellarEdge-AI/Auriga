@@ -89,7 +89,7 @@ class NewDefaults(unittest.TestCase):
                 self.assertEqual((delegation_gate.replan_steps(settings),
                                   delegation_gate.atom_l1_monitor_every_chunks(settings)), expected)
         self.assertEqual(delegation_gate.atom_settings(wall(**GRIPPER))[0], 24)
-        self.assertEqual(delegation_gate.atom_settings(wall(**GRIPPER))[7:], (2, 24))
+        self.assertEqual(delegation_gate.atom_settings(wall(**GRIPPER))[7:9], (2, 24))
         self.assertEqual(delegation_gate.monitor_steps(wall(**GRIPPER)), 4 * 24)
 
     def test_an_explicit_value_wins(self):
@@ -122,9 +122,12 @@ class NewDefaults(unittest.TestCase):
 
 class EvaluatedEquivalence(unittest.TestCase):
     def test_gripper_defaults_render_the_evaluated_texts(self):
+        # The whole-step texts (the default with atom_l1_use suited or automatic) are checked in
+        # test_atom_l1_whole_step.py; these digests are those of the texts without them.
         base = {key: value for key, value in L1.items() if key != "replan_steps"}
         for use, expected in EVALUATED_DIGESTS.items():
-            cfg = rendered_config(dict(base, atom_level_updates="gripper"), atom_l1_use=use, atom_memory="episode")
+            cfg = rendered_config(dict(base, atom_level_updates="gripper"), atom_l1_use=use, atom_memory="episode",
+                                  atom_l1_whole_step=False)
             with self.subTest(use=use):
                 self.assertEqual(digest_of(cfg), expected)
 

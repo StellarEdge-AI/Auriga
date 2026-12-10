@@ -29,8 +29,10 @@ from ...core.contracts import canonical, digest
 from ...core.presentation.feedback_delivery import execution_unconfirmed
 from ...core.tool_output import StructuredText, ToolResponse, output_contract_error
 from ...cortex.context import atom_delegation_gate
-from ...cortex.context.delegation_gate import (atom_l1_monitor_every_chunks, call_budget, fixed_budget, level_fields,
-                                                   motions_only, replan_steps, requires_instruction, supervised)
+from ...cortex.context.delegation_gate import (atom_l1_monitor_every_chunks, atom_l1_whole_step,
+                                                   atom_l1_whole_step_narrow_own, call_budget, fixed_budget,
+                                                   level_fields, motions_only, replan_steps, requires_instruction,
+                                                   supervised)
 from . import atom_levels
 from .gripper_events import SIDES, GripperTracker, verify_physical_close
 from ...robot.model.arx_contract import EE_CHUNK_POSE_CONVENTION, FRAME_ID
@@ -300,6 +302,11 @@ def run_delegation(harness, args, correlation):
             call["physical_close_check"] = False
         if motions is not None and getattr(settings, "atom_l1_settle_within_chunk", False):
             call["settle_within_chunk"] = True
+        if motions is not None and atom_l1_whole_step(settings):
+            # wall_oss.atom_l1_whole_step in force (planner texts only): recorded for the analysis of the run.
+            call["whole_step"] = True
+            if atom_l1_whole_step_narrow_own(settings):
+                call["whole_step_narrow_own"] = True
         if motions is not None and getattr(settings, "atom_l1_post_close_steps", 0):
             # wall_oss.atom_l1_post_close_steps > 0: None when the call had no continuation (counted per episode).
             call.setdefault("post_close", None)
@@ -389,6 +396,10 @@ def _update_episode_summary(store, gate, call):
         entry["physical_close_check"] = call["physical_close_check"]
     if "settle_within_chunk" in call:
         entry["settle_within_chunk"] = call["settle_within_chunk"]
+    if "whole_step" in call:
+        entry["whole_step"] = call["whole_step"]
+    if "whole_step_narrow_own" in call:
+        entry["whole_step_narrow_own"] = call["whole_step_narrow_own"]
     if "post_close" in call:
         # wall_oss.atom_l1_post_close_steps > 0 only: calls whose last motion ended on a close and continued.
         summary.setdefault("post_close_calls", 0)

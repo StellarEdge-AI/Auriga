@@ -16,7 +16,11 @@
   and the run switches to the next one at a gripper event (``*_GRIPPER`` texts; runtime/policy/gripper_events.py).
   Gripper only, earlier-harness behaviour and the gripper defaults: with ``wall_oss.atom_l1_min_motions = 2`` every
   call gives at least two motions, and with ``wall_oss.atom_l1_hold_steps > 0`` as well the second may be a hold item
-  when nothing follows the first within the call (``_LIST_MIN2``, ``*_MIN2``).
+  when nothing follows the first within the call (``_LIST_MIN2``, ``*_MIN2``). With ``wall_oss.atom_l1_whole_step``
+  (the default there, with ``atom_l1_use`` automatic = suited) the actor hands over a manipulation step whole, as one
+  ordered motion list per call, and the texts describe a policy that does no reasoning (``WHOLE_STEP_*``); with
+  ``wall_oss.atom_l1_whole_step_narrow_own`` as well their own-step sentence keeps only the condition on the step's
+  course (``WHOLE_STEP_NARROW_OWN_*``). Execution is the same either way.
 
 Both require ``wall_oss.adapter = atom``. Every sentence the actor or the supervisor reads about the Atom policy lives in
 this file, so the text can be reviewed without touching the WALL-OSS gate (``delegation_gate.py``).
@@ -456,6 +460,154 @@ EXAMPLES_L1_GRIPPER_MIN2 = [dict(EXAMPLES_L1_GRIPPER[0]),
                                               "within this call>")]
 
 
+# -------------------- gate atom_l1_v1, atom_level_updates = gripper, min motions 2 with hold items, atom_l1_use = suited:
+# wall_oss.atom_l1_whole_step. Evidence (RoboDojo 10x5, two-motion calls with 24-step hold items, atom_l1_use suited):
+# the actor handed almost only a grasp followed by a hold item to the policy and did the placement itself, because the
+# suited sentences listed the motion kinds, the examples were built around a grasp, and the texts told it to do a motion
+# that needs a fit or an alignment itself and to end a call with a hold item when it continues with its own tools.
+# The whole-step texts ask for one manipulation step per call as an ordered motion list of any kinds of motion, and
+# describe the policy as a controller that does no reasoning: the actor decides what needs reasoning before the call,
+# keeps a step whose target must be computed or given as exact numbers, or whose course depends on reading, counting or
+# comparing while it runs, finishes a step whose call returned before it was complete, and then does steps like it
+# itself for the rest of the episode. Changed: the role and suitability sentences (tool description, startup guidance),
+# the list rule, the hold-item condition, one paragraph after the hold sentences on how the run goes through the list,
+# the help of the two arm fields and the next_motions hold sentence, and the first example (three motions). The
+# supervisor texts, the schema and the execution loop (runtime/policy/delegation.py) are unchanged. Off leaves every
+# text, the schema and the examples as with atom_l1_use = suited (or every) without the option.
+_WHOLE_ROLE_TOOL = (
+    "You plan and work with your own tools, and you hand arm motions to the policy where it is suited, the suited "
+    "motions of one step per call.",
+    "You plan and work with your own tools, and you hand arm motions to the policy where it is suited: a step that "
+    "handles an object is handed over whole, as an ordered list of motions, one step per call.")
+_WHOLE_ROLE_DEVELOPER = (
+    "You plan and work with your own tools, and you hand arm motions to robot_policy_delegate where the policy is "
+    "suited, the suited motions of one step per call.",
+    "You plan and work with your own tools, and you hand arm motions to robot_policy_delegate where the policy is "
+    "suited: a step that handles an object is handed over whole, as an ordered list of motions, one step per call.")
+_WHOLE_SUITED_TOOL = (
+    "The policy is suited to a motion with a loose end tolerance: a grasp of an object that lies or stands free, a carry "
+    "and set-down in or on a place clearly larger than the object, a withdrawal or a hold; hand these over. It is less "
+    "reliable the tighter the end state is, and unreliable where the end state needs a fit or an alignment: an "
+    "insertion into an opening about the size of the object, or a set-down that needs a particular orientation of the "
+    "object; do these yourself, as well as a motion whose target must be computed or given as exact numbers. After a "
+    "call that failed (monitor_takeover, a safety stop, or a result you find wrong), " + _RETRY[1] + ".",
+    "The policy is a visuomotor controller trained to carry out manipulation steps from camera images and a short text. "
+    "It does no reasoning: it does not compute, read, count or compare, and it does not check its own result. Hand it, "
+    "whole, a manipulation step that needs no reasoning while it runs: arm motions that bring an object you name to an "
+    "end state you name, whatever kinds of motion it needs. Decide everything that needs reasoning yourself before the "
+    "call (which object, where to, in what order). A step whose target must be computed or given as exact numbers, or "
+    "whose course depends on reading, counting or comparing while it runs, you do yourself. The supervisor checks the "
+    "motions as they run and returns the call to you when progress is not as expected. When a call is returned before "
+    "the step is complete, finish that step yourself, and for the rest of the episode do steps like it yourself.")
+_WHOLE_SUITED_DEVELOPER = (
+    "Hand over a motion with a loose end tolerance: a grasp of an object that lies or stands free, a carry and set-down "
+    "in or on a place clearly larger than the object, a withdrawal or a hold. Do a motion yourself when its end state "
+    "needs a fit or an alignment (an insertion into an opening about the size of the object, a set-down that needs a "
+    "particular orientation of the object) or when its target must be computed or given as exact numbers, and to "
+    "finish a motion the policy failed at after one retry in the same wording.",
+    "Hand over whole a manipulation step that needs no reasoning while it runs: arm motions that bring an object you "
+    "name to an end state you name, whatever kinds of motion it needs. The policy is a visuomotor controller trained to "
+    "carry out manipulation steps; it does no reasoning (it does not compute, read, count or compare) and does not check "
+    "its own result, so decide which object, where to and in what order yourself before the call. Do a step yourself "
+    "when its target must be computed or given as exact numbers or its course depends on reading, counting or comparing "
+    "while it runs. When a call returns before the step is complete (monitor_takeover, a safety stop, or a result you "
+    "find wrong), finish that step yourself, and for the rest of the episode do steps like it yourself.")
+# The list rule and the hold-item condition of _list_min2, and the paragraph that follows the hold sentences.
+_WHOLE_LIST = (
+    "Give the motions that follow as one list when, at the time of the call, their order is already known and the "
+    "next motion does not depend on what the camera shows after the previous one, typically acquiring an object and "
+    "then placing it.",
+    "Give all the motions of the step as one list, in the order they are carried out.")
+_WHOLE_HOLD = (
+    "When nothing follows the first motion within this call, because you continue with your own tools or the next "
+    "motion depends on what you observe afterwards, the second item is a hold item:",
+    "When the step consists of a single motion, the second item is a hold item:")
+WHOLE_STEP_SEQUENCE = (
+    "Give all the motions of the step in one call, in order: the first motion and up to three next_motions. The policy "
+    "runs them one after another under the same sub_task, and only the motion text changes at each switch, until the "
+    "last motion has ended, the supervisor ends the call or the step limit is reached. A motion that ends on close or "
+    "open switches when that gripper change has happened; a motion whose arms are all none switches when the "
+    "supervisor's check finds it done.")
+# The changes of the tool description (use paragraph) and of the startup guidance, in order.
+WHOLE_STEP_TOOL = (_WHOLE_ROLE_TOOL, _WHOLE_SUITED_TOOL)
+WHOLE_STEP_DEVELOPER = (_WHOLE_ROLE_DEVELOPER, _WHOLE_SUITED_DEVELOPER)
+# Field help: the two arm fields without the grasp / withdrawal / place / hold examples, and the next_motions hold
+# sentence for a step of a single motion. The next_motions item help has no such example and is unchanged.
+_WHOLE_ARM_HELP = {
+    "left_arm_motion": ("The left arm's first motion as one sentence, 1..300 characters, without naming the arm, e.g. "
+                        "'Grasp the <object> on the <place>.' or 'Move the empty gripper away from the <object>.'",
+                        "The left arm's first motion, 1..300 characters, without naming the arm, as one short "
+                        "imperative sentence that names the object and, where it applies, the target place."),
+    "right_arm_motion": ("The right arm's first motion as one sentence, 1..300 characters, without naming the arm, e.g. "
+                         "'Place the <object> in the <place>.' or 'Hold the <object> steady above the <place>.'",
+                         "The right arm's first motion, 1..300 characters, without naming the arm, as one short "
+                         "imperative sentence that names the object and, where it applies, the target place."),
+}
+_WHOLE_NEXT_HOLD = (
+    "When nothing follows the first motion within this call, give a hold item:",
+    "When the step consists of a single motion, give a hold item:")
+# Examples (tool description and schema): three motions of any kind (close, open, none), then the hold-item example.
+EXAMPLES_L1_GRIPPER_WHOLE = [
+    dict(observation_id="obs_1", sub_task="<the step in progress>", left_arm_motion="<action 1>",
+         left_arm_ends_on="close", right_arm_ends_on="none",
+         next_motions=[dict(left_arm_motion="<action 2>", left_arm_ends_on="open", right_arm_ends_on="none"),
+                       dict(left_arm_motion="<action 3>", left_arm_ends_on="none", right_arm_ends_on="none")],
+         subtask_note="<what these actions achieve and the expected end state>"),
+    dict(EXAMPLES_L1_GRIPPER_MIN2[1])]
+
+
+def _l1_whole(updates, min_motions, hold, use, whole_step):
+    """wall_oss.atom_l1_whole_step in force at gate atom_l1_v1: False or True (only with atom_level_updates = gripper,
+    min motions 2, hold steps > 0 and atom_l1_use = suited)."""
+    if type(whole_step) is not bool:
+        raise ValueError("unsupported_atom_l1_whole_step:" + str(whole_step))
+    if whole_step and not (_l1_gripper(updates) and min_motions == 2 and hold and use == "suited"):
+        raise ValueError("atom_l1_whole_step_requires_gripper_min_motions_2_with_hold_and_atom_l1_use_suited")
+    return whole_step
+
+
+def _list_whole(hold):
+    """The sentences that replace ``_LIST_DEFAULT`` with whole-step in force (min motions 2 with hold items)."""
+    return _swap(_list_min2(hold), _WHOLE_LIST, _WHOLE_HOLD) + " " + WHOLE_STEP_SEQUENCE
+
+
+def field_help_l1_whole(help_l1):
+    """The field help with wall_oss.atom_l1_whole_step in force."""
+    help_l1 = dict(help_l1)
+    for name, pair in _WHOLE_ARM_HELP.items():
+        help_l1[name] = _swap(help_l1[name], pair)
+    help_l1["next_motions"] = _swap(help_l1["next_motions"], _WHOLE_NEXT_HOLD)
+    return help_l1
+
+
+# ------------- gate atom_l1_v1, wall_oss.atom_l1_whole_step with wall_oss.atom_l1_whole_step_narrow_own
+# Narrowed own-step clause: in the two whole-step suitability paragraphs (tool description, startup guidance) the
+# sentence on the steps the actor does itself keeps only the condition on the step's course (reading, counting or
+# comparing while it runs); the condition 'whose target must be computed or given as exact numbers' is left out. Only
+# these two sentences change; every other sentence, the field help, the examples, the supervisor texts and the
+# execution loop are unchanged.
+_NARROW_OWN_TOOL = (
+    "A step whose target must be computed or given as exact numbers, or whose course depends on reading, counting or "
+    "comparing while it runs, you do yourself.",
+    "A step whose course depends on reading, counting or comparing while it runs, you do yourself.")
+_NARROW_OWN_DEVELOPER = (
+    "Do a step yourself when its target must be computed or given as exact numbers or its course depends on reading, "
+    "counting or comparing while it runs.",
+    "Do a step yourself when its course depends on reading, counting or comparing while it runs.")
+WHOLE_STEP_NARROW_OWN_TOOL = (_NARROW_OWN_TOOL,)
+WHOLE_STEP_NARROW_OWN_DEVELOPER = (_NARROW_OWN_DEVELOPER,)
+
+
+def _l1_narrow_own(whole_step, narrow_own):
+    """wall_oss.atom_l1_whole_step_narrow_own at gate atom_l1_v1: False (default) or True (only with whole-step in
+    force)."""
+    if type(narrow_own) is not bool:
+        raise ValueError("unsupported_atom_l1_whole_step_narrow_own:" + str(narrow_own))
+    if narrow_own and not whole_step:
+        raise ValueError("atom_l1_whole_step_narrow_own_requires_atom_l1_whole_step")
+    return narrow_own
+
+
 def _l1_min2(updates, min_motions, hold=0):
     """wall_oss.atom_l1_min_motions at gate atom_l1_v1: 1 or 2 (only with atom_level_updates = gripper, its default);
     ``hold`` (wall_oss.atom_l1_hold_steps): 0 or the policy steps of a hold item (only with min motions 2; 24 by default
@@ -526,22 +678,33 @@ def _l1_use(use):
 
 
 def tool_description_l1(steps=2000, every=32, streak=1, fraction=0.8, memory="episode", global_task="send",
-                        use="every", updates="fixed", post_close=0, min_motions=1, hold=0):
+                        use="every", updates="fixed", post_close=0, min_motions=1, hold=0, whole_step=False,
+                        whole_step_narrow_own=False):
     """``every``: policy steps between supervisor checks of a call with an Atom Task (every call at this gate);
     ``global_task``: wall_oss.atom_global_task; ``use``: wall_oss.atom_l1_use; ``updates``:
     wall_oss.atom_level_updates ('gripper': a call carries the motion list of one step); ``post_close``:
     wall_oss.atom_l1_post_close_steps (gripper only; 0 leaves the text unchanged); ``min_motions``:
     wall_oss.atom_l1_min_motions (2: at least two motions per call); ``hold``: wall_oss.atom_l1_hold_steps (> 0, with
-    min motions 2: a hold item of that many policy steps when nothing follows); the defaults leave the text unchanged."""
+    min motions 2: a hold item of that many policy steps when nothing follows); ``whole_step``:
+    wall_oss.atom_l1_whole_step in force (True, with min motions 2, hold items and atom_l1_use = suited:
+    WHOLE_STEP_TOOL and the whole-step list rule); ``whole_step_narrow_own``: wall_oss.atom_l1_whole_step_narrow_own
+    (True, with whole_step: WHOLE_STEP_NARROW_OWN_TOOL); the defaults leave the text unchanged."""
     gripper = _l1_gripper(updates)
     min2 = _l1_min2(updates, min_motions, hold)
+    whole = _l1_whole(updates, min_motions, hold, _l1_use(use), whole_step)
+    narrow_own = _l1_narrow_own(whole, whole_step_narrow_own)
     policy, levels = _l1_texts(global_task, gripper)
     every_use = _l1_use(use) == "every"
     if gripper:
         use_text, target = (USE_L1_GRIPPER if every_use else USE_L1_SUITED_GRIPPER), SUPERVISOR_TARGET_L1_GRIPPER
     else:
         use_text, target = (USE_L1 if every_use else USE_L1_SUITED), SUPERVISOR_TARGET_L1
-    if min2:
+    if whole:
+        levels = _swap(levels, (_LIST_DEFAULT, _list_whole(hold)))
+        use_text = _swap(use_text, *WHOLE_STEP_TOOL)
+        if narrow_own:
+            use_text = _swap(use_text, *WHOLE_STEP_NARROW_OWN_TOOL)
+    elif min2:
         levels = _swap(levels, (_LIST_DEFAULT, _list_min2(hold)))
     target = _post_close_l1(target, _POST_CLOSE_AFTER_TOOL, post_close, gripper)
     return _render(policy + use_text + levels + MEMORY[memory] + TASK_RULE + STOPPING + " " + target,
@@ -549,16 +712,23 @@ def tool_description_l1(steps=2000, every=32, streak=1, fraction=0.8, memory="ep
 
 
 def developer_text_l1(steps=2000, every=32, streak=1, fraction=0.8, memory="episode", global_task="send",
-                      use="every", updates="fixed", post_close=0, min_motions=1, hold=0):
+                      use="every", updates="fixed", post_close=0, min_motions=1, hold=0, whole_step=False,
+                      whole_step_narrow_own=False):
     gripper = _l1_gripper(updates)
     min2 = _l1_min2(updates, min_motions, hold)
+    whole = _l1_whole(updates, min_motions, hold, _l1_use(use), whole_step)
+    narrow_own = _l1_narrow_own(whole, whole_step_narrow_own)
     _l1_texts(global_task)
     every_use = _l1_use(use) == "every"
     if gripper:
         template = DEVELOPER_L1_GRIPPER if every_use else DEVELOPER_L1_SUITED_GRIPPER
     else:
         template = DEVELOPER_L1 if every_use else DEVELOPER_L1_SUITED
-    if min2:
+    if whole:
+        template = _swap(template, (_LIST_DEFAULT, _list_whole(hold)), *WHOLE_STEP_DEVELOPER)
+        if narrow_own:
+            template = _swap(template, *WHOLE_STEP_NARROW_OWN_DEVELOPER)
+    elif min2:
         template = _swap(template, (_LIST_DEFAULT, _list_min2(hold)))
     template = _post_close_l1(template, _POST_CLOSE_AFTER_DEVELOPER, post_close, gripper)
     text = template.replace("{memory}", DEVELOPER_MEMORY[memory]).replace("{sent}", DEVELOPER_L1_SENT[global_task])

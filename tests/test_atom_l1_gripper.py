@@ -23,10 +23,11 @@ from test_policy_delegation import CameraRobot, DelegationFixture, FakeMonitor, 
 L1 = dict(adapter="atom", gate="atom_l1_v1", instruction_levels="model_choice", replan_steps=24, monitor_every_chunks=3,
           call_budget_max_steps=144, monitor_base_url="http://monitor.invalid/v1", monitor_key_file="/nonexistent/key")
 # Pinned: the gripper-mode values that were the defaults before the 0a55aaf call timing became the default
-# (configs/atom-l1-single-motion.json); the tests below were written for them.
+# (configs/atom-l1-single-motion.json), and the whole-step texts off (they are covered by test_atom_l1_whole_step.py);
+# the tests below were written for them.
 PREVIOUS = dict(atom_l1_monitor_every_chunks=2, atom_l1_min_motions=1, atom_l1_hold_steps=0,
                 atom_l1_max_close_settle_rows=10, atom_l1_max_open_settle_rows=6, atom_l1_settle_within_chunk=False,
-                atom_l1_physical_close_check=True)
+                atom_l1_physical_close_check=True, atom_l1_whole_step=False)
 GRIP = dict(L1, atom_level_updates="gripper", **PREVIOUS)
 SUB = "Put the red apple into the basket."
 GRASP = "Grasp the red apple on the table."
@@ -770,7 +771,7 @@ class MinMotionsHoldConfigCheck(unittest.TestCase):
         # Defaults with atom_level_updates = gripper: min motions 2, hold steps 24; elsewhere the texts get 1 and 0.
         settings = Config.from_dict(dict(wall_oss=dict(L1, atom_level_updates="gripper"))).wall_oss
         self.assertEqual((settings.atom_l1_min_motions, settings.atom_l1_hold_steps), (2, 24))
-        self.assertEqual(delegation_gate.atom_settings(settings)[7:], (2, 24))
+        self.assertEqual(delegation_gate.atom_settings(settings)[7:9], (2, 24))
         settings = Config.from_dict(dict(wall_oss=L1)).wall_oss
         self.assertEqual((settings.atom_l1_min_motions, settings.atom_l1_hold_steps), (2, 24))
         self.assertEqual(delegation_gate.atom_settings(settings)[7:], (1, 0))

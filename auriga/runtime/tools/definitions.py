@@ -601,6 +601,10 @@ def public_definitions(*, vggt_height=False, object_table=False, scene3d=False, 
             per_call_omit = wall_oss_atom[6] if len(wall_oss_atom) > 6 else True
             min_motions = wall_oss_atom[7] if len(wall_oss_atom) > 7 else 1
             hold = wall_oss_atom[8] if len(wall_oss_atom) > 8 else 0
+            # Element 9 exists only while wall_oss.atom_l1_whole_step is in force (True): texts, field help and
+            # examples only; element 10 (wall_oss.atom_l1_whole_step_narrow_own) changes the tool description only
+            # (tool_description reads both from the tuple).
+            whole_step = delegation_gate.whole_step(wall_oss_atom)
             # wall_oss_monitor = (policy steps between supervisor checks, consecutive takeover verdicts, call budget
             # fraction); used by the supervised gates. wall_oss_atom = (policy steps between supervisor checks of a call
             # with an Atom Task, atom memory mode, atom level updates[, atom global task[, atom l1 use[, atom l1 post-close
@@ -621,8 +625,9 @@ def public_definitions(*, vggt_height=False, object_table=False, scene3d=False, 
             if delegation_gate.fixed_budget(wall_oss_gate):
                 # The run fixes the call budget (wall_oss.call_budget_*); the actor does not choose one.
                 item["inputSchema"]["properties"].pop("max_policy_steps", None)
-            item["_field_help"] = delegation_gate.field_help(wall_oss_gate, updates, per_call_omit, min_motions, hold)
-            item["_examples"] = delegation_gate.examples(wall_oss_gate, updates, min_motions, hold)
+            item["_field_help"] = delegation_gate.field_help(wall_oss_gate, updates, per_call_omit, min_motions, hold,
+                                                             whole_step)
+            item["_examples"] = delegation_gate.examples(wall_oss_gate, updates, min_motions, hold, whole_step)
         if name == "robot_observe" and any(observe3d[:2]):
             from ...perception.external.obs3d import catalogue_sentence
             item["description"] += catalogue_sentence(*observe3d)
