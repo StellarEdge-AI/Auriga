@@ -464,6 +464,26 @@ The whole-step planner texts (`atom_l1_whole_step`, default `true`, with `atom_l
 
 With the production checkpoint (`base50000_refiner20k`, served by StellarVLA-Atom `feat/atom-v2-unified`) these call-timing defaults without whole-step (`atom_l1_use = every`) scored 142/228 (62.3%) on the 60 coarse pick-and-place cases of atom-bench-v2, the previous defaults with `atom_l1_post_close_steps = 24` scored 680/1258 (54.1%), and the harness at `0a55aaf` scored 235/358 (65.6%). A single 60-episode round varies by about 6 points between identical runs, so compare pooled rounds.
 
+### The evaluated whole-step setting (`configs/atom-whole-step-evaluated.json`)
+
+The RoboDojo 42×5 whole-step rounds ran the gripper defaults above with five values that are not defaults. `configs/atom-whole-step-evaluated.json` holds the gripper mode keys and these five; copy its `wall_oss` keys into a run configuration (server URLs, the supervisor endpoint and key file, and `features.wall_oss` are set by the run). With them the planner-facing texts (the `robot_policy_delegate` definition and the startup guidance) are byte-identical to those of the evaluated runs, and the call timing is the same.
+
+| Setting | Default | Evaluated runs |
+| --- | --- | --- |
+| `wall_oss.atom_memory` | `delegation` | `episode` |
+| `wall_oss.call_budget_max_steps` | `2000` | `144` |
+| `wall_oss.monitor_every_chunks` | `4` | `3` |
+| `wall_oss.monitor_model` | `gpt-6.1-sol` | `gpt-6.2-sol` |
+| `wall_oss.timeout_s` | `60.0` | `120.0` |
+
+The planner was `gpt-6.2-sol` at effort `high` (`model.name`, `model.effort`). The policy server was StellarVLA-Atom `feat/atom-v2-unified` (`9a7cbcb`) with `--replan-steps 16 --action-chunk-length 32 --num-inference-timesteps 10 --image-resize training`; the refiner switch and the normalisation key go with the checkpoint:
+
+| Checkpoint | `--refiner` | `--norm-key` |
+| --- | --- | --- |
+| `base50000_refiner20k` (production) | `checkpoint` | `ex_normal` |
+| the same base continued to 100k (`118_100000`) | `off`, or `checkpoint` with the production refiner tensors | `ex_normal` |
+| `robodojo_v2_base_100k_4452` at 50k (`123_50000`) | `off` | `robodojo_arx_x5` |
+
 ## RoboCasa Kitchen Backend (`robocasa`)
 
 The [RoboCasa365 Reproduction](robocasa.md) guide explains the conditions, the protocol, how to run them and how to verify a reproduction; this section lists the settings.

@@ -25,6 +25,7 @@ from test_atom_l1_gripper import (GRASP, HOLD, OLD_CUT, PLACEHOLDER, SUB, LoopCh
 from test_policy_delegation import DelegationFixture, FakeMonitor
 
 PRESET = Path(__file__).resolve().parents[1] / "configs" / "atom-l1-single-motion.json"
+EVALUATED_PRESET = Path(__file__).resolve().parents[1] / "configs" / "atom-whole-step-evaluated.json"
 MON = dict(monitor_base_url="http://monitor.invalid/v1", monitor_key_file="/nonexistent/key", server_url="ws://h:1")
 GRIPPER = dict(adapter="atom", gate="atom_l1_v1", instruction_levels="model_choice", atom_level_updates="gripper")
 ATOM_L1 = dict(adapter="atom", gate="atom_l1_v1", instruction_levels="model_choice")
@@ -297,6 +298,20 @@ class WholeStepConfigCheck(unittest.TestCase):
         defaults = Config.from_dict(dict(wall_oss=GRIPPER)).wall_oss
         self.assertEqual({key: value for key, value in RUN.items() if getattr(defaults, key) != value},
                          {key: value for key, value in RUN.items() if key not in GRIPPER})
+
+    def test_evaluated_preset(self):
+        """configs/atom-whole-step-evaluated.json: the gripper mode keys plus the values of the evaluated runs that
+        are not defaults; it resolves to the evaluated settings and renders the evaluated texts."""
+        values = json.loads(EVALUATED_PRESET.read_text())["wall_oss"]
+        self.assertEqual(values, RUN)
+        self.assertEqual(Config.from_dict(dict(wall_oss=values)),
+                         Config.from_dict(dict(wall_oss=dict(EVALUATED, replan_steps=None,
+                                                             atom_l1_monitor_every_chunks=None))))
+        settings = config(**values).wall_oss
+        self.assertEqual((delegation_gate.replan_steps(settings), delegation_gate.atom_l1_monitor_every_chunks(settings),
+                          delegation_gate.atom_l1_use(settings), delegation_gate.atom_l1_whole_step(settings)),
+                         (24, 1, "suited", True))
+        self.assertEqual(digest_of(config(**values)), D175F88_DIGESTS[("send", 0, True, "episode", 24)])
 
     def test_snapshot_keeps_the_automatic_value(self):
         document = Config.from_dict(dict(wall_oss=GRIPPER)).to_dict()
