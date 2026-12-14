@@ -1,0 +1,616 @@
+"""Gates for StellarVLA-Atom: what the actor (and the camera supervisor) is told when the actor delegates to Atom.
+
+* ``atom_levels_v1`` (``wall_oss.instruction_levels = model_choice``): the actor chooses the Sub Task and per-arm Atom
+  Task texts; with ``wall_oss.atom_level_updates = supervisor`` the supervisor may advance the arm motions in a call.
+* ``atom_l3l2_v1`` (``wall_oss.instruction_levels = l3_l2``): the actor writes one instruction, sent as the Sub Task
+  under the native task instruction (no Atom Task, no level choice).
+* ``atom_l1_v1`` (``wall_oss.instruction_levels = model_choice``): the actor plans and the policy executes: the actor
+  decides objects, places and order and hands every simple or clearly defined arm motion to the policy, one motion per
+  call, keeping for its own tools only motions that need reasoning or exact numbers; every call sends all three levels:
+  the native task instruction, the actor's Sub Task (the step the motion belongs to) and the per-arm Atom Task. With
+  ``wall_oss.atom_global_task = omit`` the native task instruction is not sent as the Global Task, and only the
+  sentences that say what a call sends change (``POLICY_L1_OMIT``, ``LEVELS_L1_OMIT``, ``DEVELOPER_L1_SENT``).
+  With ``wall_oss.atom_l1_use = suited`` the actor works with its own tools and hands over only the motions the
+  policy is suited to (``USE_L1_SUITED``, ``DEVELOPER_L1_SUITED``); the call format and everything else stay the
+  same. With ``wall_oss.atom_level_updates = gripper`` a call carries the motions of one step in order (``next_motions``)
+  and the run switches to the next one at a gripper event (``*_GRIPPER`` texts; runtime/policy/gripper_events.py).
+  Gripper only, earlier-harness behaviour and the gripper defaults: with ``wall_oss.atom_l1_min_motions = 2`` every
+  call gives at least two motions, and with ``wall_oss.atom_l1_hold_steps > 0`` as well the second may be a hold item
+  when nothing follows the first within the call (``_LIST_MIN2``, ``*_MIN2``).
+
+Both require ``wall_oss.adapter = atom``. Every sentence the actor or the supervisor reads about the Atom policy lives in
+this file, so the text can be reviewed without touching the WALL-OSS gate (``delegation_gate.py``).
+
+The text states facts only. Code facts are from the StellarVLA-Atom repository (f2228b0); label facts are measured on
+the training labels (``robodojo_sim_arx_x5/meta/lang_l1.jsonl`` / ``lang_l2.jsonl``, 3,500 demonstrations, 25 fps,
+sha256 equal to ``scripts/refiner/manifests/patch.sha256``):
+
+* three text levels Global Task / Sub Task / Atom Task (``wall_x/model/core/atom_memory.py`` task_block); the Global
+  Task strings are the native task instructions verbatim;
+* Sub Task: a median of 4 steps per demonstration; 92 % name one object; most start 'Place the' (44 %), 'Pick up',
+  'Press the', 'Put the', 'Insert the'; 69 / 97 / 211 frames (10 / 50 / 90 %);
+* Atom Task: per-arm segments cut at gripper close and open events (labelling prompt), so the approach and the closing
+  are one 'Grasp the ...' motion (83 % of grasp segments), carry-and-release one 'Place the ...' (or a specific verb),
+  and the withdrawal one 'Move the empty gripper ...' / 'Withdraw the empty gripper ...'; texts name the gripper or the
+  object, the arm in 4 %; 30 / 41 / 76 frames for a labelled motion; a step spans a median of 3 motions (``l1_refs``);
+* an idle arm has no text and ``atoms.cut_atoms`` / ``atom_memory.atom_text`` write it as 'Keep still'; one arm keeps
+  still in 62 % of the training atoms; a held object kept still is labelled 'Hold the ... steady ...';
+* each level dropped independently with p = 0.2 (``workspace/robodojo/atoms_base_gpt_61_sol_relabeled_50k.yml``,
+  ``atom_dataset.drop_task_levels``): all three present in 0.8^3 = 51 % of samples;
+* memory: head camera every 4 steps over the last 60 steps, plus first frames of earlier atoms
+  (``atom_memory.recent_frames`` / ``long_term_pool``); one policy step is one 25 Hz native step and one label frame.
+
+No benchmark task or object is named and no rule is derived from earlier results, with one exception: the statement
+of which motions the policy is suited to under ``wall_oss.atom_l1_use = suited`` (loose end tolerance against a fit
+or an alignment) summarises measured single-object results of the checkpoint "55k pretrain, RoboDojo 50k finetune"
+(2026-11-28), written at the level of the motion and not of a task. Procedural sentences shared with
+``pickplace_v9`` are copied verbatim (a test keeps them identical); the supervisor, budget and stop reasons are the
+``pickplace_v9`` mechanism.
+"""
+
+GATE = "atom_levels_v1"
+GATE_L3L2 = "atom_l3l2_v1"
+GATE_L1 = "atom_l1_v1"
+
+# Shared by both gates: what the policy reads and how its demonstrations were cut into steps.
+_POLICY_HEAD = ("Hand both arms to a learned visuomotor policy (StellarVLA-Atom). It runs closed-loop from the current "
+                "camera images, the gripper poses, recent head-camera images and ")
+_STEP = ("a demonstration is cut into a few consecutive steps, median 4, usually one object handled, typically 70 to "
+         "210 policy steps, written like 'Place the <object> on the <place>.' or 'Press the <object>.'")
+
+POLICY = (
+    _POLICY_HEAD + "up to three text levels. It was trained on demonstrations of whole tasks whose text always described "
+    "the current moment: Global Task, the episode's task instruction; Sub Task, the step in progress (" + _STEP + "); "
+    "Atom Task, each arm's current motion, cut where its gripper closes or opens, typically 30 to 75 policy steps, so a "
+    "step spans about 3 motions of the two arms. Motions are written without naming the arm, like 'Grasp the <object> on "
+    "the <place>.' (approach and close), 'Place the <object> in the <place>.' (carry, set down and open), 'Move the "
+    "empty gripper away from the <object>.' (withdraw) or 'Hold the <object> steady above the <place>.'; an arm without "
+    "a motion of its own is told 'Keep still', as one of the two arms is in most training motions. In training each "
+    "level was left out independently with probability 0.2, so every combination occurs; all three together (about "
+    "half of the samples) is the most common. ")
+
+_LEVELS_HEAD = (
+    "In a call the Global Task is always this episode's native task instruction. You add sub_task (a Sub Task), "
+    "left_arm_motion and/or right_arm_motion (an Atom Task; an arm you leave out is told 'Keep still'), both, or neither, "
+    "each as one sentence in the style above, naming objects by plain appearance. ")
+LEVELS = {
+    "fixed": _LEVELS_HEAD + "Your texts stay fixed until the call returns. ",
+    "supervisor": _LEVELS_HEAD + (
+        "Your Sub Task stays fixed until the call returns. When you give a Sub Task and arm motions, the supervisor may "
+        "replace the arm motions with the next motions of that step at its checks (each replacement is listed in the "
+        "receipt); otherwise your texts stay fixed. "),
+}
+
+MEMORY = {
+    "episode": ("Memory: the head camera over the last 60 steps the policy ran without interruption and, carried over "
+                "from earlier calls of this episode, head-camera images from where those calls started and ended (the "
+                "latest 10 at most); what your own actions did between calls is not in it. "),
+    "delegation": "Memory: the head camera over the last 60 steps of this call; it is empty at every call start. ",
+}
+
+# Verbatim from delegation_gate.PICKPLACE_V9 (tests/test_atom_levels.py checks they stay identical).
+TASK_RULE = ("Do a step yourself when breaking a task rule there fails the episode at once (read the task rules, e.g. a "
+             "height limit), and delegate at most its coarse object moves. ")
+STOPPING = (
+    "Stopping: every {every} policy steps a supervisor looks at the camera images since the call started and the "
+    "budget used. The call ends when it judges the subtask done (stop_reason monitor_done), or when "
+    "{streak} consecutive check(s) find that progress is not as expected (the same attempt repeated, no "
+    "object getting closer to its end state, an object lost while nothing else progresses, or too slow for "
+    "the budget left; stop_reason monitor_takeover: take over yourself); "
+    "otherwise it may use at most {fraction}% of the episode's remaining native step budget (and at most {steps} "
+    "steps), so that you keep a reserve to finish or correct the step yourself; you do not choose a budget. "
+    "Control then returns to you with a receipt (steps used, stop reason with the supervisor's reason, IK failures) "
+    "and the final observation; every step is spent from the episode's native step budget. The supervisor can be "
+    "wrong, especially for near misses (an object slightly off its target or tilted): after every call verify the "
+    "result yourself (images, geometry_query) before the next step, and correct it yourself.")
+# Atom-specific: what 'done' means for the supervisor and its cadence when an Atom Task is sent.
+SUPERVISOR_TARGET = {
+    "fixed": ("The supervisor judges the most specific text you gave (the arm motions, else the Sub Task, else the task) "
+              "and checks every {every_l1} policy steps when you give an arm motion. "),
+    "supervisor": ("The supervisor judges the most specific text you gave (the arm motions, else the Sub Task, else the "
+                   "task), but the Sub Task when you give both, and checks every {every_l1} policy steps when you give an "
+                   "arm motion. "),
+}
+
+DEVELOPER = """
+## Policy delegation with task levels (StellarVLA-Atom)
+robot_policy_delegate gives both arms to a learned policy trained on demonstrations whose text always described the current moment on three levels: the task (always sent), the step in progress (sub_task, usually one object handled, typically 70 to 210 policy steps) and each arm's current motion (left_arm_motion / right_arm_motion, cut where the gripper closes or opens, typically 30 to 75 policy steps; an arm left out is told 'Keep still'). Each level was absent from about a fifth of the training samples. Choose which levels to give, and their text, from what you observe; {updates}{memory}Do a step under an instant-fail task rule yourself. A camera supervisor ends the call when the most specific text you gave looks done (monitor_done) or after {streak} consecutive check(s) with progress not as expected (monitor_takeover), otherwise after at most {fraction}% of the remaining native step budget (at most {steps} steps), keeping you a reserve; you do not choose a budget. Verify every result yourself before the next step.
+"""
+
+DEVELOPER_UPDATES = {
+    "fixed": "the texts stay fixed until the call returns. ",
+    "supervisor": ("the Sub Task stays fixed until the call returns, and with a Sub Task and arm motions the supervisor may "
+                   "advance the arm motions within that step (it then judges the Sub Task). "),
+}
+
+DEVELOPER_MEMORY = {
+    "episode": "Its memory carries head-camera images from earlier calls of this episode, not your own actions. ",
+    "delegation": "Its memory is empty at every call start. ",
+}
+
+FIELD_HELP = {
+    "sub_task": ("Optional Sub Task (the step in progress): one sentence, 1..300 characters, naming the object and where "
+                 "it goes by plain appearance, e.g. 'Place the <object> on the <place>.' Omit for no Sub Task."),
+    "left_arm_motion": ("Optional Atom Task for the left arm: its current motion as one sentence, 1..300 characters, "
+                        "without naming the arm, e.g. 'Grasp the <object> on the <place>.' or 'Move the empty gripper "
+                        "away from the <object>.' If only the right arm has a motion, the left arm is told 'Keep still'. "
+                        "Omit both arm fields for no Atom Task."),
+    "right_arm_motion": ("Optional Atom Task for the right arm: its current motion as one sentence, 1..300 characters, "
+                         "without naming the arm, e.g. 'Place the <object> in the <place>.' or 'Hold the <object> steady "
+                         "above the <place>.' If only the left arm has a motion, the right arm is told 'Keep still'. Omit "
+                         "both arm fields for no Atom Task."),
+}
+
+LEVEL_FIELDS = ("sub_task", "left_arm_motion", "right_arm_motion")
+MAX_LEVEL_CHARS = 300
+
+EXAMPLES = [dict(observation_id="obs_1", sub_task="<the step in progress>",
+                 left_arm_motion="<the current motion of the left arm>",
+                 subtask_note="<which step this is and the expected end state>")]
+
+# Camera supervisor, wall_oss.atom_level_updates = supervisor: appended to its question at the checks of a call that
+# sends a Sub Task and arm motions (runtime/policy/progress_monitor.py parses next_motion).
+SUPERVISOR_MOTIONS = """The policy is also told one current motion per arm (the sub-instruction above is the step it belongs to): {motions}
+Each motion was cut where that arm's gripper closes or opens and typically takes 30 to 75 policy steps. When an arm's motion is complete and the sub-instruction is not done, give the next motions with verdict normal by adding "next_motion": {{"left": "<sentence>" | null, "right": "<sentence>" | null}} to the JSON (null = that arm keeps still; repeat a motion that is still in progress). Write each like the policy's training labels, one motion per arm without naming the arm, objects by plain appearance: 'Grasp the <object> on the <place>.' (approach and close), 'Place the <object> in the <place>.' (carry, set down and open), 'Move the empty gripper away from the <object>.' (withdraw), 'Hold the <object> steady above the <place>.' Leave next_motion out while the current motions are still in progress, and with done or takeover."""
+
+# ---------------------------------------------------------------- gate atom_l3l2_v1: one instruction as the Sub Task
+POLICY_L3L2 = (
+    _POLICY_HEAD + "two text levels: the episode's task instruction (always sent) and your instruction as the step in "
+    "progress. It was trained on demonstrations of whole tasks whose step text always described the step in progress: "
+    + _STEP + "; in training the step text was left out with probability 0.2. ")
+LEVELS_L3L2 = (
+    "Instruction: the step in progress as one sentence in that style, naming the object and where it goes by plain "
+    "appearance; it is sent with the task instruction (the task instruction itself sends the task alone) and stays fixed "
+    "until the call returns. ")
+DEVELOPER_L3L2 = """
+## Policy delegation (StellarVLA-Atom)
+robot_policy_delegate gives both arms to a learned policy trained on demonstrations whose text described the task (always sent) and the step in progress (your instruction: usually one object handled, typically 70 to 210 policy steps, one sentence naming the object and where it goes). {memory}Do a step under an instant-fail task rule yourself. A camera supervisor ends the call when the step looks done (monitor_done) or after {streak} consecutive check(s) with progress not as expected (monitor_takeover), otherwise after at most {fraction}% of the remaining native step budget (at most {steps} steps), keeping you a reserve; you do not choose a budget. Verify every result yourself before the next step.
+"""
+FIELD_HELP_L3L2 = {"instruction": (
+    "Required. The step in progress as one sentence, 1..2000 characters, naming the object and where it goes by plain "
+    "appearance, e.g. 'Place the <object> on the <place>.'; sent with the episode's task instruction (the task "
+    "instruction itself sends the task alone).")}
+EXAMPLES_L3L2 = [dict(observation_id="obs_1", instruction="<the step in progress>",
+                      subtask_note="<which step this is and the expected end state>")]
+
+# ---------------------------------------------------------------- gate atom_l1_v1: the actor plans, the policy executes
+_MOTION = ("an arm's motion is cut where its gripper closes or opens, typically 30 to 75 policy steps, and written without "
+           "naming the arm, like 'Grasp the <object> on the <place>.' (approach and close), 'Place the <object> in the "
+           "<place>.' (carry, set down and open), 'Move the empty gripper away from the <object>.' (withdraw) or 'Hold "
+           "the <object> steady above the <place>.'; an arm without a motion of its own is told 'Keep still', as one of "
+           "the two arms is in most training motions")
+# wall_oss.atom_global_task: 'send' = the native task instruction travels as the Global Task; 'omit' = the policy reads
+# only the actor's Sub Task and arm motions. Only the sentences about what a call sends differ between the two.
+_POLICY_L1_HEAD = ("Hand both arms to a learned visuomotor policy (StellarVLA-Atom) for one arm motion. It runs "
+                   "closed-loop from the current camera images, the gripper poses, recent head-camera images and ")
+_POLICY_L1_BODY = (
+    " text levels. It was trained on demonstrations of whole tasks whose text always described the current moment on "
+    "all three: the episode's task instruction; the step in progress (" + _STEP + "); and each arm's current motion ("
+    + _MOTION + "). A step spans about 3 motions of the two arms. ")
+POLICY_L1 = _POLICY_L1_HEAD + "three" + _POLICY_L1_BODY
+POLICY_L1_OMIT = _POLICY_L1_HEAD + "two" + _POLICY_L1_BODY
+USE_L1 = (
+    "You plan and the policy executes. You decide the objects, the places and the order, read, count and reason where "
+    "the task needs it, and check every result; the arm motions themselves go to the policy, one motion per call. Hand "
+    "over every motion that is simple or clearly defined: a single trajectory that needs no reasoning once you have "
+    "named the object and the place, such as a grasp, a carry and set-down, a withdrawal or a hold. Keep for your own "
+    "tools only a motion that cannot be told in one such sentence: one whose target must be computed or given as exact "
+    "numbers. After a call that failed (monitor_takeover, a safety stop, or a result you find wrong), you may re-issue "
+    "the same motion once in the same wording; otherwise finish that motion yourself and hand over the next one. ")
+# wall_oss.atom_l1_use = suited: the actor keeps working with its own tools and hands over the motions the policy is
+# suited to. Only this paragraph (and DEVELOPER_L1_SUITED) differs from the 'every' text.
+USE_L1_SUITED = (
+    "You plan and work with your own tools, and you hand single arm motions to the policy where it is suited, one motion "
+    "per call. You decide the objects, the places and the order, read, count and reason where the task needs it, and "
+    "check every result. The policy is suited to a motion with a loose end tolerance: a grasp of an object that lies or "
+    "stands free, a carry and set-down in or on a place clearly larger than the object, a withdrawal or a hold; hand "
+    "these over. It is less reliable the tighter the end state is, and unreliable where the end state needs a fit or an "
+    "alignment: an insertion into an opening about the size of the object, or a set-down that needs a particular "
+    "orientation of the object; do these yourself, as well as a motion whose target must be computed or given as exact "
+    "numbers. After a call that failed (monitor_takeover, a safety stop, or a result you find wrong), you may re-issue "
+    "the same motion once in the same wording; otherwise finish that motion yourself. ")
+_LEVELS_L1_BODY = (
+    "sub_task, the step this motion belongs to, and left_arm_motion and/or right_arm_motion, the motion itself, each as "
+    "one sentence in the styles above, naming objects by plain appearance; an arm you leave out is told 'Keep still'. "
+    "Keep the sub_task wording unchanged across the calls of one step. One call is one motion per arm, and your texts "
+    "stay fixed until the call returns. ")
+LEVELS_L1 = "Every call sends all three levels. The task instruction is added for you; you give " + _LEVELS_L1_BODY
+LEVELS_L1_OMIT = ("Every call sends two levels. The policy does not receive the task instruction, so the sub_task has to "
+                  "name the object and the destination by itself; you give " + _LEVELS_L1_BODY)
+SUPERVISOR_TARGET_L1 = "The supervisor judges the arm motions you gave, not the whole step."
+DEVELOPER_L1 = """
+## Arm motions by a learned policy (StellarVLA-Atom)
+You plan and the policy executes. Decide the objects, the places and the order yourself, then hand each arm motion to robot_policy_delegate, one motion per call. Every call gives the step the motion belongs to (sub_task: usually one object handled, like 'Place the <object> on the <place>.'; keep its wording across the calls of one step) and the motion itself (left_arm_motion / right_arm_motion: cut where the gripper closes or opens, typically 30 to 75 policy steps, like 'Grasp the <object> on the <place>.'; an arm left out is told 'Keep still'){sent} Hand over every motion that is simple or clearly defined: a single trajectory that needs no reasoning once the object and the place are named. Use your own tools only for a motion whose target must be computed or given as exact numbers, and to finish a motion the policy failed at after one retry in the same wording. {memory}Do a step under an instant-fail task rule yourself. A camera supervisor ends the call when the motion looks done (monitor_done) or after {streak} consecutive check(s) with progress not as expected (monitor_takeover), otherwise after at most {fraction}% of the remaining native step budget (at most {steps} steps); you do not choose a budget. Verify every result yourself before the next step.
+"""
+DEVELOPER_L1_SUITED = """
+## Arm motions by a learned policy (StellarVLA-Atom)
+You plan and work with your own tools, and you hand single arm motions to robot_policy_delegate where the policy is suited, one motion per call. Every call gives the step the motion belongs to (sub_task: usually one object handled, like 'Place the <object> on the <place>.'; keep its wording across the calls of one step) and the motion itself (left_arm_motion / right_arm_motion: cut where the gripper closes or opens, typically 30 to 75 policy steps, like 'Grasp the <object> on the <place>.'; an arm left out is told 'Keep still'){sent} Hand over a motion with a loose end tolerance: a grasp of an object that lies or stands free, a carry and set-down in or on a place clearly larger than the object, a withdrawal or a hold. Do a motion yourself when its end state needs a fit or an alignment (an insertion into an opening about the size of the object, a set-down that needs a particular orientation of the object) or when its target must be computed or given as exact numbers, and to finish a motion the policy failed at after one retry in the same wording. {memory}Do a step under an instant-fail task rule yourself. A camera supervisor ends the call when the motion looks done (monitor_done) or after {streak} consecutive check(s) with progress not as expected (monitor_takeover), otherwise after at most {fraction}% of the remaining native step budget (at most {steps} steps); you do not choose a budget. Verify every result yourself before the next step.
+"""
+DEVELOPER_L1_SENT = {
+    "send": "; the task instruction is always sent with them, so the policy reads all three levels it was trained on.",
+    "omit": ("; the task instruction is not sent, so the policy reads only these two levels and the sub_task has to name "
+             "the object and the destination by itself."),
+}
+FIELD_HELP_L1 = {
+    "sub_task": ("Required. The step in progress this motion belongs to: one sentence, 1..300 characters, naming the "
+                 "object and where it goes by plain appearance, e.g. 'Place the <object> on the <place>.' Keep the same "
+                 "wording across the calls of one step."),
+    "left_arm_motion": ("The left arm's motion as one sentence, 1..300 characters, without naming the arm, e.g. 'Grasp "
+                        "the <object> on the <place>.' or 'Move the empty gripper away from the <object>.' If only the "
+                        "right arm has a motion, the left arm is told 'Keep still'. Give at least one of the two arm "
+                        "fields."),
+    "right_arm_motion": ("The right arm's motion as one sentence, 1..300 characters, without naming the arm, e.g. 'Place "
+                         "the <object> in the <place>.' or 'Hold the <object> steady above the <place>.' If only the left "
+                         "arm has a motion, the right arm is told 'Keep still'. Give at least one of the two arm fields."),
+    "omit_global_task": ("Optional boolean. When true, the policy reads only your sub_task and arm motions without the "
+                         "episode's overall task instruction — use for out-of-order or custom intermediate steps."),
+}
+L1_FIELDS = ("sub_task", "left_arm_motion", "right_arm_motion")
+EXAMPLES_L1 = [dict(observation_id="obs_1", sub_task="<the step in progress>",
+                    left_arm_motion="<the motion of the left arm>",
+                    subtask_note="<which motion this is and the expected end state>")]
+
+
+# ------------------------------------------- gate atom_l1_v1, wall_oss.atom_level_updates = gripper: a motion list per call
+# A call carries the motions of one step in order (the arm fields as the first motion, next_motions for up to three more)
+# and declares per arm and motion the gripper change that ends it (left_arm_ends_on / right_arm_ends_on: close, open or
+# none); the run switches to the next motion when every arm declared close or open has made that change (the event the
+# training motions were cut at) and returns after the last one. Only the sentences that state the call format, the use
+# paragraph's "one motion per call", the supervisor target and the field help / example differ from the one-motion text;
+# the training facts, the memory, the task-rule and stopping sentences are unchanged.
+def _swap(text, *pairs):
+    for old, new in pairs:
+        if text.count(old) != 1:
+            raise AssertionError("atom_delegation_gate: sentence to replace not found once: " + old)
+        text = text.replace(old, new)
+    return text
+
+
+_RETRY = ("you may re-issue the same motion once in the same wording; otherwise finish that motion yourself",
+          "you may re-issue the motions that are not done once in the same wording; otherwise finish the current motion "
+          "yourself")
+_POLICY_L1_HEAD_GRIPPER = _swap(_POLICY_L1_HEAD, ("for one arm motion.", "for the arm motions of one step, in order."))
+USE_L1_GRIPPER = _swap(USE_L1, ("the arm motions themselves go to the policy, one motion per call.",
+                                "the arm motions themselves go to the policy, the motions of one step per call."),
+                       _RETRY, ("and hand over the next one.", "and hand over the next ones."))
+USE_L1_SUITED_GRIPPER = _swap(USE_L1_SUITED,
+                              ("you hand single arm motions to the policy where it is suited, one motion per call.",
+                               "you hand arm motions to the policy where it is suited, the suited motions of one step "
+                               "per call."), _RETRY)
+ENDS_ON = ("close", "open", "none")
+_LIST_DEFAULT = (
+    "Give the motions of a step as one list by default when, at the time of the call, their order is already known and "
+    "the next motion does not depend on what the camera shows after the previous one, typically acquiring an object and "
+    "then placing it; give a single motion when the next motion depends on the observed outcome of this one.")
+MOTION_LIST = (
+    "A call carries the motions of one step in order: left_arm_motion and/or right_arm_motion are the first motion, and "
+    "next_motions lists up to three following ones, each with its own left_arm_motion and/or right_arm_motion. For every "
+    "motion you also state, per arm, the gripper change that ends that arm's part of it (left_arm_ends_on / "
+    "right_arm_ends_on): close for a motion that ends with the gripper closing on an object, open for a motion that ends "
+    "with the gripper releasing, and none for a motion without a gripper change, such as pushing, pressing, moving or "
+    "holding, and for an arm that keeps still. The training motions were cut at these changes: the approach and the "
+    "closing are one grasp motion (close), the carry and the release are one placing motion (open), and what follows a "
+    "release is a separate motion. Only a change into the stated state counts: a gripper that is already closed when a "
+    "grasp motion starts has to open and then close again, and a change in the other direction or of an arm stated none "
+    "does not end the motion. A motion ends when every arm stated close or open has made its change; the run then "
+    "switches to the next motion without returning to you, and the call returns after the last one. A motion whose arms "
+    "are all none is ended by the supervisor's check, or by the step budget. " + _LIST_DEFAULT + " ")
+_LEVELS_L1_BODY_GRIPPER = _swap(
+    _LEVELS_L1_BODY,
+    ("sub_task, the step this motion belongs to, and left_arm_motion and/or right_arm_motion, the motion itself,",
+     "sub_task, the step the motions belong to, and the motions themselves,"),
+    ("One call is one motion per arm, and your texts stay fixed until the call returns. ", MOTION_LIST))
+LEVELS_L1_GRIPPER = "Every call sends all three levels. The task instruction is added for you; you give " + \
+    _LEVELS_L1_BODY_GRIPPER
+LEVELS_L1_OMIT_GRIPPER = ("Every call sends two levels. The policy does not receive the task instruction, so the sub_task "
+                          "has to name the object and the destination by itself; you give " + _LEVELS_L1_BODY_GRIPPER)
+SUPERVISOR_TARGET_L1_GRIPPER = (
+    "The supervisor judges the current motion, not the whole step: when it judges that motion done, the run switches to "
+    "the next motion, or the call returns after the last one (monitor_done). When the last motion has made its stated "
+    "gripper changes, the call returns with stop_reason motions_done. The step limit applies per motion: a call with several "
+    "motions may use that many steps for each of them, within the same share of the remaining budget; the receipt lists "
+    "every switch (atom_updates) and the motion the call ended in.")
+_DEVELOPER_L1_FORMAT = (
+    "then hand each arm motion to robot_policy_delegate, one motion per call. Every call gives the step the motion belongs "
+    "to (sub_task: usually one object handled, like 'Place the <object> on the <place>.'; keep its wording across the "
+    "calls of one step) and the motion itself (left_arm_motion / right_arm_motion: cut where the gripper closes or "
+    "opens, typically 30 to 75 policy steps, like 'Grasp the <object> on the <place>.'; an arm left out is told 'Keep "
+    "still'){sent}",
+    "then hand the arm motions to robot_policy_delegate, the motions of one step per call. Every call gives the step the "
+    "motions belong to (sub_task: usually one object handled, like 'Place the <object> on the <place>.'; keep its "
+    "wording across the calls of one step) and the motions in order (left_arm_motion / right_arm_motion for the first, "
+    "next_motions for up to three following ones; a motion typically takes 30 to 75 policy steps, like 'Grasp the "
+    "<object> on the <place>.' (approach and close) or 'Place the <object> in the <place>.' (carry and release); an arm "
+    "left out is told 'Keep still'){sent} For each arm of each motion state the gripper change that ends it "
+    "(left_arm_ends_on / right_arm_ends_on): close when it ends with the gripper closing on an object, open when it ends "
+    "with the gripper releasing, none when it has no gripper change (pushing, pressing, moving, holding, or an arm that "
+    "keeps still). Only a change into the stated state counts. A motion ends when every arm stated close or open has "
+    "made its change; the run then switches to the next motion without returning, and returns after the last one "
+    "(motions_done). A motion whose arms are all none is ended by the supervisor's check. " + _LIST_DEFAULT)
+_DEVELOPER_L1_SUPERVISOR = (
+    "A camera supervisor ends the call when the motion looks done (monitor_done) or after {streak} consecutive check(s) "
+    "with progress not as expected (monitor_takeover), otherwise after at most {fraction}% of the remaining native step "
+    "budget (at most {steps} steps); you do not choose a budget.",
+    "A camera supervisor checks the current motion: when it looks done the run switches to the next motion, or the call "
+    "returns after the last one (monitor_done); after {streak} consecutive check(s) with progress not as expected the "
+    "call returns (monitor_takeover); otherwise a call may use at most {fraction}% of the remaining native step budget "
+    "(at most {steps} steps per motion); you do not choose a budget.")
+DEVELOPER_L1_GRIPPER = _swap(DEVELOPER_L1, ("Decide the objects, the places and the order yourself, " + _DEVELOPER_L1_FORMAT[0],
+                                            "Decide the objects, the places and the order yourself, " + _DEVELOPER_L1_FORMAT[1]),
+                             _DEVELOPER_L1_SUPERVISOR)
+DEVELOPER_L1_SUITED_GRIPPER = _swap(
+    DEVELOPER_L1_SUITED,
+    ("you hand single arm motions to robot_policy_delegate where the policy is suited, one motion per call. Every call "
+     "gives the step the motion belongs to",
+     "you hand arm motions to robot_policy_delegate where the policy is suited, the suited motions of one step per call. "
+     "Every call gives the step the motions belong to"),
+    ("and the motion itself (left_arm_motion / right_arm_motion: cut where the gripper closes or opens, typically 30 to "
+     "75 policy steps, like 'Grasp the <object> on the <place>.'; an arm left out is told 'Keep still'){sent}",
+     _DEVELOPER_L1_FORMAT[1].split("wording across the calls of one step) ", 1)[1]),
+    _DEVELOPER_L1_SUPERVISOR)
+FIELD_HELP_L1_GRIPPER = {
+    "sub_task": ("Required. The step in progress these motions belong to: one sentence, 1..300 characters, naming the "
+                 "object and where it goes by plain appearance, e.g. 'Place the <object> on the <place>.' Keep the same "
+                 "wording across the calls of one step."),
+    "left_arm_motion": ("The left arm's first motion as one sentence, 1..300 characters, without naming the arm, e.g. "
+                        "'Grasp the <object> on the <place>.' or 'Move the empty gripper away from the <object>.' If only "
+                        "the right arm has a motion, the left arm is told 'Keep still'. Give at least one of the two arm "
+                        "fields."),
+    "right_arm_motion": ("The right arm's first motion as one sentence, 1..300 characters, without naming the arm, e.g. "
+                         "'Place the <object> in the <place>.' or 'Hold the <object> steady above the <place>.' If only "
+                         "the left arm has a motion, the right arm is told 'Keep still'. Give at least one of the two arm "
+                         "fields."),
+    "left_arm_ends_on": ("Required. The gripper change that ends the left arm's part of the first motion: 'close' (the "
+                         "gripper closes on an object), 'open' (the gripper releases) or 'none' (no gripper change, such "
+                         "as pushing, pressing, moving or holding; always 'none' for an arm that keeps still). Only a "
+                         "change into the stated state counts."),
+    "right_arm_ends_on": ("Required. The gripper change that ends the right arm's part of the first motion: 'close' (the "
+                          "gripper closes on an object), 'open' (the gripper releases) or 'none' (no gripper change, "
+                          "such as pushing, pressing, moving or holding; always 'none' for an arm that keeps still). "
+                          "Only a change into the stated state counts."),
+    "next_motions": ("Optional. Up to three motions of the same step that follow the first one, in order; each gives "
+                     "left_arm_motion and/or right_arm_motion in the same style (an arm left out is told 'Keep "
+                     "still') and left_arm_ends_on and right_arm_ends_on. The run switches to the next motion when "
+                     "every arm stated close or open in the current one has made that change, or when the supervisor "
+                     "judges the current motion done."),
+    "omit_global_task": FIELD_HELP_L1["omit_global_task"],
+}
+NEXT_MOTION_ITEM_HELP = {
+    "left_arm_motion": "The left arm's motion in this item as one sentence, 1..300 characters, without naming the arm.",
+    "right_arm_motion": "The right arm's motion in this item as one sentence, 1..300 characters, without naming the arm.",
+    "left_arm_ends_on": ("Required. The gripper change that ends the left arm's part of this motion: close, open or none "
+                         "(none for no gripper change and for an arm that keeps still)."),
+    "right_arm_ends_on": ("Required. The gripper change that ends the right arm's part of this motion: close, open or "
+                          "none (none for no gripper change and for an arm that keeps still)."),
+}
+EXAMPLES_L1_GRIPPER = [dict(observation_id="obs_1", sub_task="<the step in progress>",
+                            left_arm_motion="<the first motion of the left arm, ending when its gripper closes>",
+                            left_arm_ends_on="close", right_arm_ends_on="none",
+                            next_motions=[dict(left_arm_motion="<the next motion of the left arm, ending when its "
+                                                               "gripper opens>",
+                                               left_arm_ends_on="open", right_arm_ends_on="none")],
+                            subtask_note="<which motions these are and the expected end state>")]
+LEVEL_UPDATES_L1 = ("fixed", "gripper")
+# wall_oss.atom_l1_post_close_steps > 0 (gripper only): the one sentence added after the motions_done sentence of the tool
+# description and of the startup guidance; with 0 both texts are unchanged.
+POST_CLOSE_L1 = ("When the last motion ends with a gripper closing, the policy keeps running for {post_close} more "
+                 "policy steps before the call returns, so it finishes closing and may start lifting.")
+_POST_CLOSE_AFTER_TOOL = "the call returns with stop_reason motions_done."
+_POST_CLOSE_AFTER_DEVELOPER = "and returns after the last one (motions_done)."
+
+
+def _post_close_l1(text, after, post_close, gripper):
+    """Insert POST_CLOSE_L1 (with the step count) after ``after`` when ``post_close`` > 0 at the gripper setting."""
+    if type(post_close) is not int or post_close < 0:
+        raise ValueError("unsupported_atom_l1_post_close_steps:" + str(post_close))
+    if not post_close:
+        return text
+    if not gripper:
+        raise ValueError("atom_l1_post_close_steps_requires_atom_level_updates_gripper")
+    return _swap(text, (after, after + " " + POST_CLOSE_L1.replace("{post_close}", str(post_close))))
+
+
+# ------------------------- gate atom_l1_v1, atom_level_updates = gripper, wall_oss.atom_l1_min_motions = 2: two or more
+# Restores the earlier harness's (0a55aaf) wording (the gripper default: min motions 2, hold steps 24). Every call
+# gives at least two consecutive motions, as in the training
+# demonstrations, where one motion is always followed by the next under the policy's control. With
+# wall_oss.atom_l1_hold_steps > 0 as well, when nothing follows the first motion within the call the second item is a
+# hold item (both arms keep still for that many policy steps, then the call returns). Only the list-default sentence
+# (tool and developer text), the next_motions field help, the item help of the arm fields, the schema (next_motions
+# required; with holds an item may leave both arm motions out) and the examples (with holds) differ from the gripper
+# text. With min motions 2 and hold steps > 0 the texts are those of the earlier harness word for word; with hold steps
+# 0 the hold sentences are left out. The defaults (1 and 0) leave every text unchanged.
+MIN_MOTIONS_L1 = (1, 2)
+_LIST_MIN2_MOTIONS = (
+    "Every call gives at least two consecutive motions of the step, because the policy was trained on demonstrations in "
+    "which one motion is always followed by the next. Give the motions that follow as one list when, at the time of the "
+    "call, their order is already known and the next motion does not depend on what the camera shows after the previous "
+    "one, typically acquiring an object and then placing it.")
+_LIST_HOLD = (
+    "When nothing follows the first motion within this call, because you continue with your own tools or the next motion "
+    "depends on what you observe afterwards, the second item is a hold item: both arms keep still for a short time "
+    "({hold} policy steps), after which the call returns with stop_reason motions_done. Write a hold item as a "
+    "next_motions item without left_arm_motion and right_arm_motion and with left_arm_ends_on and right_arm_ends_on "
+    "none; the policy is told 'Keep still' for both arms, and the hold ends by itself after its steps, without the "
+    "supervisor's check.")
+_LIST_MIN2 = _LIST_MIN2_MOTIONS + " " + _LIST_HOLD
+_NEXT_MOTIONS_MIN2 = "Required, at least one item. " + FIELD_HELP_L1_GRIPPER["next_motions"].split("Optional. ", 1)[1]
+_NEXT_MOTIONS_HOLD = (
+    " When nothing follows the first motion within this call, give a hold item: no left_arm_motion and no "
+    "right_arm_motion, left_arm_ends_on and right_arm_ends_on none; both arms keep still for a short time, then the call "
+    "returns.")
+FIELD_HELP_L1_GRIPPER_MIN2 = dict(FIELD_HELP_L1_GRIPPER, next_motions=_NEXT_MOTIONS_MIN2 + _NEXT_MOTIONS_HOLD)
+FIELD_HELP_L1_GRIPPER_MIN2_NO_HOLD = dict(FIELD_HELP_L1_GRIPPER, next_motions=_NEXT_MOTIONS_MIN2)
+NEXT_MOTION_ITEM_HELP_MIN2 = dict(
+    NEXT_MOTION_ITEM_HELP,
+    left_arm_motion=("The left arm's motion in this item as one sentence, 1..300 characters, without naming the arm. "
+                     "Leave out both arm motions for a hold item."),
+    right_arm_motion=("The right arm's motion in this item as one sentence, 1..300 characters, without naming the arm. "
+                      "Leave out both arm motions for a hold item."))
+EXAMPLES_L1_GRIPPER_MIN2 = [dict(EXAMPLES_L1_GRIPPER[0]),
+                            dict(observation_id="obs_1", sub_task="<the step in progress>",
+                                 left_arm_motion="<the motion of the left arm, ending when its gripper closes>",
+                                 left_arm_ends_on="close", right_arm_ends_on="none",
+                                 next_motions=[dict(left_arm_ends_on="none", right_arm_ends_on="none")],
+                                 subtask_note="<which motion this is; a hold item follows because nothing follows it "
+                                              "within this call>")]
+
+
+def _l1_min2(updates, min_motions, hold=0):
+    """wall_oss.atom_l1_min_motions at gate atom_l1_v1: 1 or 2 (only with atom_level_updates = gripper, its default);
+    ``hold`` (wall_oss.atom_l1_hold_steps): 0 or the policy steps of a hold item (only with min motions 2; 24 by default
+    with atom_level_updates = gripper)."""
+    if min_motions not in MIN_MOTIONS_L1:
+        raise ValueError("unsupported_atom_l1_min_motions:" + str(min_motions))
+    if type(hold) is not int or hold < 0:
+        raise ValueError("unsupported_atom_l1_hold_steps:" + str(hold))
+    if min_motions == 2 and not _l1_gripper(updates):
+        raise ValueError("atom_l1_min_motions_2_requires_atom_level_updates_gripper")
+    if hold and min_motions != 2:
+        raise ValueError("atom_l1_hold_steps_requires_atom_l1_min_motions_2")
+    return min_motions == 2
+
+
+def _list_min2(hold):
+    """The sentences that replace ``_LIST_DEFAULT`` at min motions 2 (the hold sentences only when ``hold`` > 0)."""
+    return _LIST_MIN2_MOTIONS + (" " + _LIST_HOLD.replace("{hold}", str(hold)) if hold else "")
+
+
+def _render(template, steps, every, streak, fraction, every_l1=32):
+    return template.replace("{fraction}", str(int(round(fraction * 100)))).format(
+        steps=steps, every=every, streak=streak, every_l1=every_l1)
+
+
+def tool_description(steps=2000, every=64, streak=1, fraction=0.8, every_l1=32, memory="episode", updates="fixed"):
+    return _render(POLICY + LEVELS[updates] + MEMORY[memory] + TASK_RULE + STOPPING + " "
+                   + SUPERVISOR_TARGET[updates].rstrip(), steps, every, streak, fraction, every_l1)
+
+
+def developer_text(steps=2000, every=64, streak=1, fraction=0.8, every_l1=32, memory="episode", updates="fixed"):
+    text = DEVELOPER.replace("{memory}", DEVELOPER_MEMORY[memory]).replace("{updates}", DEVELOPER_UPDATES[updates])
+    return _render(text, steps, every, streak, fraction, every_l1)
+
+
+def tool_description_l3l2(steps=2000, every=72, streak=1, fraction=0.8, memory="episode"):
+    return _render(POLICY_L3L2 + LEVELS_L3L2 + MEMORY[memory] + TASK_RULE + STOPPING, steps, every, streak, fraction)
+
+
+def developer_text_l3l2(steps=2000, every=72, streak=1, fraction=0.8, memory="episode"):
+    return _render(DEVELOPER_L3L2.replace("{memory}", DEVELOPER_MEMORY[memory]), steps, every, streak, fraction)
+
+
+GLOBAL_TASK_MODES = ("send", "omit")
+L1_USE_MODES = ("every", "suited")
+
+
+def _l1_texts(global_task, gripper=False):
+    if global_task not in GLOBAL_TASK_MODES:
+        raise ValueError("unsupported_atom_global_task:" + str(global_task))
+    if gripper:
+        head = _POLICY_L1_HEAD_GRIPPER + ("three" if global_task == "send" else "two") + _POLICY_L1_BODY
+        return head, (LEVELS_L1_GRIPPER if global_task == "send" else LEVELS_L1_OMIT_GRIPPER)
+    return (POLICY_L1, LEVELS_L1) if global_task == "send" else (POLICY_L1_OMIT, LEVELS_L1_OMIT)
+
+
+def _l1_gripper(updates):
+    """wall_oss.atom_level_updates at gate atom_l1_v1: 'fixed' (one motion per call) or 'gripper' (a motion list)."""
+    if updates not in LEVEL_UPDATES_L1:
+        raise ValueError("unsupported_atom_level_updates_at_atom_l1_v1:" + str(updates))
+    return updates == "gripper"
+
+
+def _l1_use(use):
+    if use not in L1_USE_MODES:
+        raise ValueError("unsupported_atom_l1_use:" + str(use))
+    return use
+
+
+def tool_description_l1(steps=2000, every=32, streak=1, fraction=0.8, memory="episode", global_task="send",
+                        use="every", updates="fixed", post_close=0, min_motions=1, hold=0):
+    """``every``: policy steps between supervisor checks of a call with an Atom Task (every call at this gate);
+    ``global_task``: wall_oss.atom_global_task; ``use``: wall_oss.atom_l1_use; ``updates``:
+    wall_oss.atom_level_updates ('gripper': a call carries the motion list of one step); ``post_close``:
+    wall_oss.atom_l1_post_close_steps (gripper only; 0 leaves the text unchanged); ``min_motions``:
+    wall_oss.atom_l1_min_motions (2: at least two motions per call); ``hold``: wall_oss.atom_l1_hold_steps (> 0, with
+    min motions 2: a hold item of that many policy steps when nothing follows); the defaults leave the text unchanged."""
+    gripper = _l1_gripper(updates)
+    min2 = _l1_min2(updates, min_motions, hold)
+    policy, levels = _l1_texts(global_task, gripper)
+    every_use = _l1_use(use) == "every"
+    if gripper:
+        use_text, target = (USE_L1_GRIPPER if every_use else USE_L1_SUITED_GRIPPER), SUPERVISOR_TARGET_L1_GRIPPER
+    else:
+        use_text, target = (USE_L1 if every_use else USE_L1_SUITED), SUPERVISOR_TARGET_L1
+    if min2:
+        levels = _swap(levels, (_LIST_DEFAULT, _list_min2(hold)))
+    target = _post_close_l1(target, _POST_CLOSE_AFTER_TOOL, post_close, gripper)
+    return _render(policy + use_text + levels + MEMORY[memory] + TASK_RULE + STOPPING + " " + target,
+                   steps, every, streak, fraction)
+
+
+def developer_text_l1(steps=2000, every=32, streak=1, fraction=0.8, memory="episode", global_task="send",
+                      use="every", updates="fixed", post_close=0, min_motions=1, hold=0):
+    gripper = _l1_gripper(updates)
+    min2 = _l1_min2(updates, min_motions, hold)
+    _l1_texts(global_task)
+    every_use = _l1_use(use) == "every"
+    if gripper:
+        template = DEVELOPER_L1_GRIPPER if every_use else DEVELOPER_L1_SUITED_GRIPPER
+    else:
+        template = DEVELOPER_L1 if every_use else DEVELOPER_L1_SUITED
+    if min2:
+        template = _swap(template, (_LIST_DEFAULT, _list_min2(hold)))
+    template = _post_close_l1(template, _POST_CLOSE_AFTER_DEVELOPER, post_close, gripper)
+    text = template.replace("{memory}", DEVELOPER_MEMORY[memory]).replace("{sent}", DEVELOPER_L1_SENT[global_task])
+    return _render(text, steps, every, streak, fraction)
+
+
+def supervisor_motions(motion_line):
+    """The supervisor's addendum at a check where it may advance the arm motions (``motion_line``: the Atom Task line)."""
+    return SUPERVISOR_MOTIONS.replace("{motions}", motion_line).replace("{{", "{").replace("}}", "}")
+
+
+def adjust_schema(schema):
+    """The robot_policy_delegate input schema at atom_levels_v1: no instruction (the Global Task is the native task text),
+    the optional level fields instead."""
+    schema["properties"].pop("instruction", None)
+    for name in LEVEL_FIELDS:
+        schema["properties"][name] = dict(type="string", minLength=1, maxLength=MAX_LEVEL_CHARS)
+    schema["required"] = ["observation_id"]
+    return schema
+
+
+def adjust_schema_l1(schema, updates="fixed", per_call_omit=True, min_motions=1, hold=0):
+    """The robot_policy_delegate input schema at atom_l1_v1: sub_task (required) and the two arm motion fields (at least
+    one is required, checked at admission); no instruction. With wall_oss.atom_level_updates = gripper also the required
+    left_arm_ends_on / right_arm_ends_on (close, open or none) and next_motions: up to three further {left_arm_motion,
+    right_arm_motion, left_arm_ends_on, right_arm_ends_on} items (at least one arm each, both end events required).
+    ``per_call_omit`` (wall_oss.atom_per_call_omit): false leaves out the optional omit_global_task field (a call that
+    passes it is refused at admission, runtime/policy/delegation.py). ``min_motions`` (wall_oss.atom_l1_min_motions) 2:
+    next_motions is required (at least one item); ``hold`` (wall_oss.atom_l1_hold_steps) > 0: an item may leave both arm
+    motions out (a hold item: both end events none, checked at admission)."""
+    schema["properties"].pop("instruction", None)
+    for name in L1_FIELDS:
+        schema["properties"][name] = dict(type="string", minLength=1, maxLength=MAX_LEVEL_CHARS)
+    if per_call_omit:
+        schema["properties"]["omit_global_task"] = dict(type="boolean")
+    schema["required"] = ["observation_id", "sub_task"]
+    min2 = _l1_min2(updates, min_motions, hold)
+    if _l1_gripper(updates):
+        ends = ("left_arm_ends_on", "right_arm_ends_on")
+        helps = NEXT_MOTION_ITEM_HELP_MIN2 if hold else NEXT_MOTION_ITEM_HELP
+        for name in ends:
+            schema["properties"][name] = dict(type="string", enum=list(ENDS_ON))
+        item = {name: dict(type="string", minLength=1, maxLength=MAX_LEVEL_CHARS,
+                           description=helps[name])
+                for name in ("left_arm_motion", "right_arm_motion")}
+        item.update({name: dict(type="string", enum=list(ENDS_ON), description=helps[name])
+                     for name in ends})
+        schema["properties"]["next_motions"] = dict(type="array", maxItems=3, items=dict(
+            type="object", properties=item, required=list(ends), minProperties=2 if hold else 3,
+            additionalProperties=False))
+        schema["required"] = ["observation_id", "sub_task", *ends]
+        if min2:
+            schema["properties"]["next_motions"]["minItems"] = 1
+            schema["required"].append("next_motions")
+    return schema

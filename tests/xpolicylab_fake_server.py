@@ -125,3 +125,112 @@ class FakeWallXServer:
         return dict(actions=actions, kfmem_state=dict(version=1, prev_sim_frame=now, mem_frame_ids=memory,
                     last_sel_frame=now, consec_skip=0, dump_count=state["dump_count"], rng_state=b"\x08" * 16,
                     ring_plan=dict(RING_PLAN)))
+
+
+ATOM_SHORT_TERM, ATOM_STRIDE, ATOM_HORIZON = 15, 4, 32
+
+
+class FakeAtomServer(FakeWallXServer):
+    """Stand-in for StellarVLA-Atom ``wall_x.serving.robodojo.serve`` with an atom-memory checkpoint.
+
+    XPolicyLab v1 envelope with ``infer`` -> ``infer_result`` (payload ``observation``), stateless server, and the
+    request checks of ``AtomMemoryRoboDojoPolicy.memory_for``: ``atom_memory_v1.version`` 1, integer ``sim_frame`` /
+    ``atom_index``, both ``strict`` (every ``now - 4k`` from 0) and ``explicit`` (``explicit_recent_v1``: strictly
+    increasing ``recent`` < ``now``, <= ``short_term``, exact ``stride`` diffs, ``now - recent[-1] == stride`` when
+    non-empty, monotonic ``atoms`` <= ``now``) modes, plus ``omit_global_task`` and ``left_described``/``right_described``.
+    """
+
+    def __init__(self, *, chunk=32, replan=16, fault=None, delay_s=0.0,
+                 capabilities=("omit_global_task", "explicit_recent_v1"), policy_meta=None):
+        self.capabilities = tuple(capabilities)
+        self.policy_meta = dict(policy_meta) if policy_meta is not None else dict(
+            replan_steps=replan, action_horizon=chunk, short_term=ATOM_SHORT_TERM, stride=ATOM_STRIDE,
+            capacity=10, refiner_enabled=False, pose_fp64=True, pin_gripper_unit_range=True)
+        super().__init__(chunk=chunk, replan=replan, fault=fault, delay_s=delay_s)
+
+    def _handle(self, websocket):
+        for raw in websocket:
+            frame = msgpack.unpackb(raw, raw=False, object_hook=msgpack_numpy.decode)
+            self.frames.append(frame)
+            kind = frame["message_type"]
+            try:
+                if kind == "hello":
+                    reply = self._reply(frame, "hello_ack", dict(
+                        ok=True, server="wall_x", capabilities=list(self.capabilities),
+                        policy_meta=dict(self.policy_meta)))
+                elif kind == "reset":
+                    reply = self._reply(frame, "reset_result", dict(ok=True, result=dict(
+                        version=1, atom_index=None, atoms=[], recent=[])))
+                elif kind == "infer":
+                    if self.fault == "error":
+                        raise ValueError("synthetic infer failure")
+                    payload = dict(self._atom_infer(frame["payload"]["observation"]), latency_ms=1.0)
+                    reply = self._reply(frame, "infer_result", payload)
+                elif kind == "close":
+                    continue
+                else:
+                    raise ValueError("unknown message_type: " + kind)
+            except Exception as error:
+                self.errors.append(str(error))
+                reply = self._reply(frame, "error", dict(code="invalid_frame", message=str(error), details={}))
+            websocket.send(reply)
+
+    def _atom_infer(self, obs):
+        self.observations.append(obs)
+        for camera in CAMERAS:
+            image = obs["vision"][camera]["color"]
+            assert isinstance(image, np.ndarray) and image.dtype == np.uint8 and image.ndim == 3, camera
+        assert isinstance(obs["instruction"], str) and obs["instruction"].strip()
+        if obs.get("omit_global_task"):
+            assert obs.get("sub_tasks") or obs.get("atom_task") is not None, "omit_global_task requires sub_task or atom_task"
+        if obs.get("atom_task") is not None:
+            atom_task = obs["atom_task"]
+            for flag in ("left_described", "right_described"):
+                if flag in atom_task:
+                    assert type(atom_task[flag]) is bool, f"{flag} must be bool"
+        raw = obs["atom_memory_v1"]
+        assert raw["version"] == 1, "atom_memory_v1.version must equal 1"
+        now, atom_index = obs["sim_frame"], obs["atom_index"]
+        assert type(now) is int and now >= 0 and type(atom_index) is int and atom_index >= 0
+        for item in raw["atoms"] + raw["recent"]:
+            assert type(item["sim_frame"]) is int and item["face_view"].dtype == np.uint8 and item["face_view"].ndim == 3
+        atoms = [item["sim_frame"] for item in raw["atoms"]]
+        if atom_index != raw.get("atom_index"):
+            atoms.append(now)
+        recent_mode = raw.get("recent_mode", "strict")
+        assert recent_mode in ("strict", "explicit"), f"unsupported recent_mode: {recent_mode}"
+        if recent_mode == "explicit":
+            recent_ids = [item["sim_frame"] for item in raw["recent"]]
+            assert len(recent_ids) <= ATOM_SHORT_TERM, "explicit recent exceeds short_term"
+            for i in range(len(recent_ids)):
+                assert recent_ids[i] < now, f"explicit recent frame {recent_ids[i]} >= now {now}"
+                if i > 0:
+                    assert recent_ids[i] - recent_ids[i - 1] == ATOM_STRIDE, f"explicit recent non-stride diff: {recent_ids}"
+            if recent_ids:
+                assert now - recent_ids[-1] == ATOM_STRIDE, f"explicit recent tail {recent_ids[-1]} not stride from {now}"
+            for i in range(len(atoms)):
+                assert atoms[i] <= now, f"explicit atom frame {atoms[i]} > now {now}"
+                if i > 0:
+                    assert atoms[i] > atoms[i - 1], f"explicit atoms not strictly monotonic: {atoms}"
+            boundary = recent_ids[0] if recent_ids else now
+        else:
+            wanted = [now - ATOM_STRIDE * k for k in range(ATOM_SHORT_TERM, 0, -1) if now - ATOM_STRIDE * k >= 0]
+            sent = {item["sim_frame"] for item in raw["recent"]}
+            missing = [i for i in wanted if i not in sent]
+            assert not missing, f"atom_memory_v1.recent lacks frames {missing}"
+            boundary = wanted[0] if wanted else now
+        keep = [f for f in atoms[:-1] if f < boundary][-10:]
+        pose = np.asarray(obs["state"]["left_ee_pose"], dtype=np.float64)
+        actions = []
+        for step in range(self.chunk):
+            row = {}
+            for side in ("left", "right"):
+                position = (pose[:3] + 0.001 * (step + 1)).astype(np.float32)
+                row[side + "_ee_pose"] = np.concatenate([position, np.asarray([1, 0, 0, 0], np.float32)])
+                row[side + "_ee_joint_state"] = np.asarray([0.5], np.float32)
+            actions.append(row)
+        state = dict(version=1, atom_index=atom_index,
+                     atom_frame_ids=[f for f in atoms if f in keep or f >= boundary or f == atoms[-1]],
+                     recent_frames=ATOM_SHORT_TERM, recent_stride=ATOM_STRIDE)
+        score = dict(q_l2=0.75) if "atom_l2_mc_v1" in obs else {}
+        return dict(actions=actions, atom_memory_v1=state, actions_batch=[actions], **score)

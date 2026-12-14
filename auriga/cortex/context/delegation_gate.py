@@ -28,6 +28,7 @@ selects the text:
 Every delegation and its outcome are logged by runtime/policy/delegation.py so
 the quality of the gate can be measured offline.
 """
+from . import atom_delegation_gate
 
 MECHANISM = (
     "Delegate a whole subtask to the WALL-OSS-1.0-lite vision-language-action policy (dual-arm, native "
@@ -78,10 +79,12 @@ PICKPLACE_V9_EXAMPLES = [dict(observation_id="obs_1",
                               instruction="<one plain command in the style of the native task instruction>",
                               subtask_note="<which step this is and the expected end state>")]
 
-GATES = ("none", "pickplace_v9")
-# Gates with the camera supervisor (runtime/policy/progress_monitor.py), an actor-written instruction and a call budget
-# fixed by the run (max_policy_steps not published, a supplied value ignored).
-SUPERVISED_GATES = ("pickplace_v9",)
+GATES = ("none", "pickplace_v9", "atom_levels_v1", "atom_l3l2_v1", "atom_l1_v1")
+# Gates with the camera supervisor (runtime/policy/progress_monitor.py) and a call budget fixed by the run
+# (max_policy_steps not published, a supplied value ignored). The StellarVLA-Atom gates atom_levels_v1 (actor-chosen task
+# levels), atom_l3l2_v1 (one instruction as the Sub Task) and atom_l1_v1 (single arm motions, only where needed) keep all
+# of their text in atom_delegation_gate.py.
+SUPERVISED_GATES = ("pickplace_v9", "atom_levels_v1", "atom_l3l2_v1", "atom_l1_v1")
 
 
 def _render(template, steps, every, streak, fraction):
@@ -102,9 +105,29 @@ def supervised(gate):
     return gate in SUPERVISED_GATES
 
 
-def tool_description(gate, call_budget=2000, monitor_every=64, monitor_streak=1, call_fraction=0.8):
+def tool_description(gate, call_budget=2000, monitor_every=64, monitor_streak=1, call_fraction=0.8,
+                     atom=(32, "episode", "fixed", "send", "every")):
+    """``atom`` = (policy steps between supervisor checks of a call with an Atom Task, wall_oss.atom_memory,
+    wall_oss.atom_level_updates[, wall_oss.atom_global_task[, wall_oss.atom_l1_use[,
+    wall_oss.atom_l1_post_close_steps[, wall_oss.atom_per_call_omit[, wall_oss.atom_l1_min_motions[,
+    wall_oss.atom_l1_hold_steps]]]]]]); used by the Atom gates only (atom_per_call_omit changes the input schema and
+    field help only, see ``field_help``)."""
     if gate == "pickplace_v9":
         return pickplace_v9(call_budget, monitor_every, monitor_streak, call_fraction)
+    if gate == atom_delegation_gate.GATE:
+        return atom_delegation_gate.tool_description(call_budget, monitor_every, monitor_streak, call_fraction,
+                                                     *atom[:3])
+    if gate == atom_delegation_gate.GATE_L3L2:
+        return atom_delegation_gate.tool_description_l3l2(call_budget, monitor_every, monitor_streak, call_fraction,
+                                                          atom[1])
+    if gate == atom_delegation_gate.GATE_L1:
+        # Every call at this gate sends an Atom Task, so the supervisor cadence is the Atom Task cadence.
+        return atom_delegation_gate.tool_description_l1(call_budget, atom[0], monitor_streak, call_fraction, atom[1],
+                                                        atom[3] if len(atom) > 3 else "send",
+                                                        atom[4] if len(atom) > 4 else "every", atom[2],
+                                                        atom[5] if len(atom) > 5 else 0,
+                                                        atom[7] if len(atom) > 7 else 1,
+                                                        atom[8] if len(atom) > 8 else 0)
     return MECHANISM
 
 
@@ -113,12 +136,14 @@ def fixed_budget(gate):
     return supervised(gate)
 
 
-def call_budget(settings, native_remaining=None):
+def call_budget(settings, native_remaining=None, motions=1):
     """The per-call budget the run fixes, or None when the actor chooses max_policy_steps. pickplace_v9:
-    wall_oss.call_budget_fraction of the episode's remaining native budget, at most wall_oss.call_budget_max_steps."""
+    wall_oss.call_budget_fraction of the episode's remaining native budget, at most wall_oss.call_budget_max_steps.
+    ``motions`` (wall_oss.atom_level_updates = gripper): a call with n motion items may use n times the single-motion
+    cap, still within the same share of the remaining budget."""
     if not fixed_budget(settings.gate):
         return None
-    cap = settings.call_budget_max_steps
+    cap = settings.call_budget_max_steps * motions
     if not isinstance(native_remaining, int):
         return cap
     return max(1, min(cap, int(native_remaining * settings.call_budget_fraction)))
@@ -130,30 +155,136 @@ def published_budget(settings):
 
 
 def requires_instruction(gate):
-    """Gates at which the actor must write the policy instruction itself."""
-    return supervised(gate)
+    """Gates at which the actor must write the policy instruction itself (atom_levels_v1 sends level fields instead)."""
+    return gate in ("pickplace_v9", atom_delegation_gate.GATE_L3L2)
 
 
-def field_help(gate):
-    """Gate-specific overrides of robot_policy_delegate field help (empty for none)."""
+def level_fields(gate):
+    """Whether the actor writes Atom task levels (sub_task, left_arm_motion, right_arm_motion; at atom_l1_v1 the two arm
+    motions only) instead of instruction."""
+    return gate in (atom_delegation_gate.GATE, atom_delegation_gate.GATE_L1)
+
+
+def motions_only(gate):
+    """Whether every call must give all levels: a Sub Task and an arm motion (atom_l1_v1)."""
+    return gate == atom_delegation_gate.GATE_L1
+
+
+def field_help(gate, updates="fixed", per_call_omit=True, min_motions=1, hold=0):
+    """Gate-specific overrides of robot_policy_delegate field help (empty for none). ``updates``:
+    wall_oss.atom_level_updates (gate atom_l1_v1 with 'gripper' describes the motion list); ``per_call_omit``:
+    wall_oss.atom_per_call_omit (false drops the omit_global_task help at gate atom_l1_v1); ``min_motions``:
+    wall_oss.atom_l1_min_motions (2: next_motions is required); ``hold``: wall_oss.atom_l1_hold_steps (> 0: it may hold
+    a hold item)."""
+    if gate == atom_delegation_gate.GATE:
+        return dict(atom_delegation_gate.FIELD_HELP)
+    if gate == atom_delegation_gate.GATE_L3L2:
+        return dict(atom_delegation_gate.FIELD_HELP_L3L2)
+    if gate == atom_delegation_gate.GATE_L1:
+        if updates == "gripper" and min_motions == 2:
+            help_l1 = dict(atom_delegation_gate.FIELD_HELP_L1_GRIPPER_MIN2 if hold
+                           else atom_delegation_gate.FIELD_HELP_L1_GRIPPER_MIN2_NO_HOLD)
+        else:
+            help_l1 = dict(atom_delegation_gate.FIELD_HELP_L1_GRIPPER if updates == "gripper"
+                           else atom_delegation_gate.FIELD_HELP_L1)
+        if not per_call_omit:
+            help_l1.pop("omit_global_task", None)
+        return help_l1
     return dict(PICKPLACE_V9_FIELD_HELP) if gate == "pickplace_v9" else {}
 
 
-def examples(gate):
+def examples(gate, updates="fixed", min_motions=1, hold=0):
+    if gate == atom_delegation_gate.GATE:
+        return [dict(item) for item in atom_delegation_gate.EXAMPLES]
+    if gate == atom_delegation_gate.GATE_L3L2:
+        return [dict(item) for item in atom_delegation_gate.EXAMPLES_L3L2]
+    if gate == atom_delegation_gate.GATE_L1:
+        if updates == "gripper" and min_motions == 2 and hold:
+            # wall_oss.atom_l1_hold_steps > 0: a second example shows a grasp followed by a hold item.
+            return [dict(item) for item in atom_delegation_gate.EXAMPLES_L1_GRIPPER_MIN2]
+        return [dict(item) for item in (atom_delegation_gate.EXAMPLES_L1_GRIPPER if updates == "gripper"
+                                        else atom_delegation_gate.EXAMPLES_L1)]
     return [dict(item) for item in PICKPLACE_V9_EXAMPLES] if gate == "pickplace_v9" else None
+
+
+def _atom_l1_gripper(settings):
+    """Gate atom_l1_v1 with adapter atom and atom_level_updates gripper; a missing attribute counts as another mode."""
+    return (getattr(settings, "adapter", None) == "atom"
+            and getattr(settings, "gate", None) == atom_delegation_gate.GATE_L1
+            and getattr(settings, "atom_level_updates", None) == "gripper")
+
+
+def replan_steps(settings):
+    """Policy rows executed per inference: wall_oss.replan_steps, or when it is None (automatic) 24 at gate atom_l1_v1
+    with adapter atom and atom_level_updates gripper and 16 otherwise."""
+    value = getattr(settings, "replan_steps", None)
+    if value is not None:
+        return value
+    return 24 if _atom_l1_gripper(settings) else 16
+
+
+def atom_l1_monitor_every_chunks(settings):
+    """Supervisor cadence (chunks) of a call that sends an Atom Task: wall_oss.atom_l1_monitor_every_chunks, or when it
+    is None (automatic) 1 at gate atom_l1_v1 with adapter atom and atom_level_updates gripper and 2 otherwise."""
+    value = getattr(settings, "atom_l1_monitor_every_chunks", 2)
+    if value is not None:
+        return value
+    return 1 if _atom_l1_gripper(settings) else 2
 
 
 def monitor_steps(settings):
     """Policy steps between two supervisor checks."""
-    return settings.monitor_every_chunks * settings.replan_steps
+    return settings.monitor_every_chunks * replan_steps(settings)
+
+
+def atom_settings(settings):
+    """(policy steps between supervisor checks of a call with an Atom Task, atom memory mode, atom level updates,
+    atom global task, atom l1 use, atom l1 post-close steps, atom per-call omit, atom l1 min motions, policy steps of a
+    hold item) for the Atom gates. Outside atom_level_updates = gripper the min motions and hold steps passed are 1 and
+    0 (the texts of a single motion): there the config keeps them at their gripper defaults (2 and 24)."""
+    gripper = (motions_only(getattr(settings, "gate", None))
+               and getattr(settings, "atom_level_updates", "fixed") == "gripper")
+    return (atom_l1_monitor_every_chunks(settings) * replan_steps(settings),
+            getattr(settings, "atom_memory", "delegation"), getattr(settings, "atom_level_updates", "fixed"),
+            getattr(settings, "atom_global_task", "send"), getattr(settings, "atom_l1_use", "every"),
+            getattr(settings, "atom_l1_post_close_steps", 0), getattr(settings, "atom_per_call_omit", True),
+            getattr(settings, "atom_l1_min_motions", 1) if gripper else 1,
+            getattr(settings, "atom_l1_hold_steps", 0) if gripper else 0)
+
+
+CHUNK_JUDGE_GUIDANCE = ("Delegate the current subtask with its ordered arm motions. Gripper events advance motions. "
+                        "Each Atom chunk is judged before it executes. On atom_low_confidence use your own tools "
+                        "immediately to finish this subtask from the returned observation. Delegate again for a "
+                        "different subtask.")
+
+L2_ID_GUIDANCE = ("Before delegating, register the distinct L2 goals of this episode once using task_plan.l2_subtasks. "
+                  "Use the returned l2_id on each delegation; task_plan read lists the IDs and their owners. "
+                  "Use your own tools for all remaining motions of any L2 handed back to you.")
 
 
 def developer_instructions(config):
     """Startup guidance appended to the actor instructions, or empty."""
-    if not config.features.wall_oss or config.wall_oss.gate != "pickplace_v9":
+    if not config.features.wall_oss or config.wall_oss.gate not in SUPERVISED_GATES:
         return ""
     if "robot_policy_delegate" in config.features.disabled_tools:
         return ""
     settings = config.wall_oss
+    if getattr(settings, "atom_mc_judge_only", False):
+        return (CHUNK_JUDGE_GUIDANCE + " " + L2_ID_GUIDANCE
+                if settings.atom_mc_l2_id_lock else CHUNK_JUDGE_GUIDANCE)
+    if settings.gate == atom_delegation_gate.GATE:
+        return atom_delegation_gate.developer_text(published_budget(settings), monitor_steps(settings),
+                                                   settings.monitor_takeover_consecutive, settings.call_budget_fraction,
+                                                   *atom_settings(settings)[:3])
+    if settings.gate == atom_delegation_gate.GATE_L3L2:
+        return atom_delegation_gate.developer_text_l3l2(published_budget(settings), monitor_steps(settings),
+                                                        settings.monitor_takeover_consecutive,
+                                                        settings.call_budget_fraction, atom_settings(settings)[1])
+    if settings.gate == atom_delegation_gate.GATE_L1:
+        every, memory, updates, global_task, use, post_close, _, min_motions, hold = atom_settings(settings)
+        return atom_delegation_gate.developer_text_l1(published_budget(settings), every,
+                                                      settings.monitor_takeover_consecutive,
+                                                      settings.call_budget_fraction, memory, global_task, use, updates,
+                                                      post_close, min_motions, hold)
     return developer_pickplace_v9(published_budget(settings), monitor_steps(settings),
                                   settings.monitor_takeover_consecutive, settings.call_budget_fraction)
