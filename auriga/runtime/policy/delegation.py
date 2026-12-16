@@ -677,6 +677,11 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
                                     or supervision_mode_opt is not None)
     supervision_mode = supervision_mode_opt or ("adaptive" if getattr(settings, "monitor_adaptive", False)
                                                 else "every_chunk")
+    delegation_mode = (public.get("delegation_mode") or "whole_step") if getattr(settings, "atom_synergy", False) else None
+    if delegation_mode == "coarse_handoff":
+        # Coarse handoff is bounded to a single-motion step budget so control returns promptly to System 2.
+        budget = min(budget, settings.call_budget_max_steps)
+    open_continuations = 0
     max_skip_chunks = int(getattr(settings, "monitor_max_skip_chunks", 3))
     last_calibrated_p = None
     prev_calibrated_p = None
@@ -859,7 +864,6 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
                     event = dict(event, motion=motion_index + 1)
             locked_arms_chunk = []
             locked_targets_chunk = {}
-            chunk_lock_stats = None
             if lock_passive and current is not None and isinstance(current.get("atom"), dict):
                 atom_arms = current["atom"]
                 active_list = [s for s in SIDES if atom_arms.get(s) is not None]
@@ -867,39 +871,9 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
                 if len(active_list) == 1 and len(idle_list) == 1 and idle_list[0] in motion_lock_targets:
                     locked_arms_chunk = list(idle_list)
                     locked_targets_chunk = {idle_list[0]: motion_lock_targets[idle_list[0]]}
-                    rows, chunk_lock_stats = clamp_passive_arms(rows, locked_arms_chunk, locked_targets_chunk)
-                    if chunk_lock_stats is not None:
-                        if passive_lock_summary is None:
-                            passive_lock_summary = dict(
-                                locked_arms=list(chunk_lock_stats["locked_arms"]),
-                                clamped_rows=chunk_lock_stats["clamped_rows"],
-                                max_suppressed_pos_delta_m=chunk_lock_stats["max_suppressed_pos_delta_m"],
-                                max_suppressed_gripper_delta=chunk_lock_stats["max_suppressed_gripper_delta"],
-                            )
-                        else:
-                            for s in chunk_lock_stats["locked_arms"]:
-                                if s not in passive_lock_summary["locked_arms"]:
-                                    passive_lock_summary["locked_arms"].append(s)
-                            passive_lock_summary["clamped_rows"] += chunk_lock_stats["clamped_rows"]
-                            passive_lock_summary["max_suppressed_pos_delta_m"] = max(
-                                passive_lock_summary["max_suppressed_pos_delta_m"],
-                                chunk_lock_stats["max_suppressed_pos_delta_m"],
-                            )
-                            passive_lock_summary["max_suppressed_gripper_delta"] = max(
-                                passive_lock_summary["max_suppressed_gripper_delta"],
-                                chunk_lock_stats["max_suppressed_gripper_delta"],
-                            )
-            inferences.append(dict(index=index, sim_frame=prediction.get("sim_frame"),
-                chunk_length=prediction.get("chunk_length"), executed_rows=len(rows),
-                inference_seconds=prediction.get("inference_seconds"),
-                memory_frame_ids=prediction.get("memory_frame_ids"),
-                **{key: prediction[key] for key in ("atom_index", "recent_frame_ids", "long_term_frames", "step_ticks",
-                                                    "long_term_max")
-                   if key in prediction}, **({"gripper_event": event} if event is not None else {}),
-                **({"post_close": True} if post_close is not None else {}),
-                **({"q_l2": q} if threshold is not None else {}),
-                **({"passive_arm_lock": chunk_lock_stats} if chunk_lock_stats is not None else {})))
             state_before_chunk = _latest_robot_state(harness) if kinematic_enabled else None
+            # Pass raw policy rows plus locked_arms/locked_arm_targets to EEChunkAction so execute_ee_chunk clamps
+            # exactly once and reports the true suppressed delta in its chunk receipt (no double clamping).
             action = dict(schema_version="0.1", **harness.identity, world_kind="observed", type="EEChunkAction",
                 action_id=f"{delegation_id}-chunk-{index:03d}",
                 based_on_observation_id=harness.latest["observation_id"], frame_id=FRAME_ID,
@@ -913,13 +887,54 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
             result = harness.execute(action, correlation, policy_capture=sink)
             chunk_ids.append(action["action_id"])
             receipt = result["receipt"]
+            chunk_lock_stats = receipt.get("passive_arm_lock")
+            effective_rows = rows
+            if locked_arms_chunk:
+                clamped_preview, preview_stats = clamp_passive_arms(rows, locked_arms_chunk, locked_targets_chunk)
+                effective_rows = clamped_preview
+                if chunk_lock_stats is None:
+                    chunk_lock_stats = preview_stats
+            if chunk_lock_stats is not None:
+                if passive_lock_summary is None:
+                    passive_lock_summary = dict(
+                        locked_arms=list(chunk_lock_stats["locked_arms"]),
+                        clamped_rows=chunk_lock_stats["clamped_rows"],
+                        max_suppressed_pos_delta_m=chunk_lock_stats["max_suppressed_pos_delta_m"],
+                        max_suppressed_gripper_delta=chunk_lock_stats["max_suppressed_gripper_delta"],
+                    )
+                else:
+                    for s in chunk_lock_stats["locked_arms"]:
+                        if s not in passive_lock_summary["locked_arms"]:
+                            passive_lock_summary["locked_arms"].append(s)
+                    passive_lock_summary["clamped_rows"] += chunk_lock_stats["clamped_rows"]
+                    passive_lock_summary["max_suppressed_pos_delta_m"] = max(
+                        passive_lock_summary["max_suppressed_pos_delta_m"],
+                        chunk_lock_stats["max_suppressed_pos_delta_m"],
+                    )
+                    passive_lock_summary["max_suppressed_gripper_delta"] = max(
+                        passive_lock_summary["max_suppressed_gripper_delta"],
+                        chunk_lock_stats["max_suppressed_gripper_delta"],
+                    )
+                passive_lock_summary["suppressed_large_motion"] = (
+                    passive_lock_summary["max_suppressed_pos_delta_m"] >= 0.08
+                )
+            inferences.append(dict(index=index, sim_frame=prediction.get("sim_frame"),
+                chunk_length=prediction.get("chunk_length"), executed_rows=len(rows),
+                inference_seconds=prediction.get("inference_seconds"),
+                memory_frame_ids=prediction.get("memory_frame_ids"),
+                **{key: prediction[key] for key in ("atom_index", "recent_frame_ids", "long_term_frames", "step_ticks",
+                                                    "long_term_max")
+                   if key in prediction}, **({"gripper_event": event} if event is not None else {}),
+                **({"post_close": True} if post_close is not None else {}),
+                **({"q_l2": q} if threshold is not None else {}),
+                **({"passive_arm_lock": chunk_lock_stats} if chunk_lock_stats is not None else {})))
             executed = receipt.get("executed_native_steps")
             if type(executed) is int and executed >= 0:
                 steps += executed
             elif receipt.get("status") != "rejected":
                 steps_known = False
             if executed and executed > 0:
-                last_row = rows[min(executed, len(rows)) - 1]
+                last_row = effective_rows[min(executed, len(effective_rows)) - 1]
             last_chunk_ik_failed = 0
             last_chunk_max_consec_ik = 0
             for side, counts in (receipt.get("ee_chunk_ik") or {}).items():
@@ -1053,16 +1068,43 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
                         else:
                             tracker.defer_close_confirmation(event, policy_step=steps)
                             event = None
-            if event is not None and motion_index + 1 >= len(motions):
+            if event is not None and (motion_index + 1 >= len(motions) or delegation_mode == "coarse_handoff"):
                 arms = ", ".join(f"{item['arm']} gripper {item['gripper']} at policy step {item['policy_step']}"
                                  for item in event["events"])
                 stop = (MOTIONS_DONE, f"{arms} in the last motion ({motion_index + 1} of {len(motions)})")
                 if not (post_close_steps and any(item.get("gripper") == "closed" for item in event["events"])):
-                    break
-                # The last motion ended on a close: continue under the same texts (see post_close_steps above).
-                post_close = dict(requested=post_close_steps, executed=0, start_policy_step=steps, ended_by=None,
-                                  done_verdicts=0)
-                post_close_stop, stop = stop, None
+                    if (supervisor is not None and getattr(settings, "monitor_goal_aware", False)
+                            and any(item.get("gripper") == "opened" for item in event["events"])
+                            and delegation_mode != "coarse_handoff"):
+                        chunks_since_check = 0
+                        fired = _supervise(harness, supervisor, settings, public, steps, head_history, monitor, correlation,
+                                           instruction=(atom_levels.supervisor_instruction(
+                                               current, "supervisor" if advance else "fixed") if current is not None else None),
+                                           motions=atom_levels.atom_line(current["atom"]) if advance else None)
+                        monitor.pop("next_motion", None)
+                        last_mon = monitor.get("last") or {}
+                        verdict = last_mon.get("verdict")
+                        if fired is not None and fired[0] == "monitor_takeover":
+                            stop = fired
+                        elif verdict == "takeover":
+                            stop = ("monitor_takeover",
+                                    f"terminal release check judged subgoal incomplete at policy step {steps}: "
+                                    + str(last_mon.get("reason") or "unstable or unseated release"))
+                        elif verdict == "normal" and steps < budget and open_continuations < 2:
+                            open_continuations += 1
+                            stop = None
+                            tracker.begin(ends[motion_index], motion_index + 1, policy_step=steps)
+                        elif verdict == "done":
+                            stop = (MOTIONS_DONE, stop[1] + " (terminal check confirmed seated/done)")
+                        elif verdict == "normal":
+                            stop = (MOTIONS_DONE, stop[1] + " (terminal check noted subgoal still in progress)")
+                    if stop is not None:
+                        break
+                else:
+                    # The last motion ended on a close: continue under the same texts (see post_close_steps above).
+                    post_close = dict(requested=post_close_steps, executed=0, start_policy_step=steps, ended_by=None,
+                                      done_verdicts=0)
+                    post_close_stop, stop = stop, None
             elif event is not None:
                 motion_index += 1
                 start_motion()
@@ -1177,6 +1219,14 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
                    final_observation_id=final_observation, ik_failed_steps=ik, last_policy_action=_last_action(last_row))
     if passive_lock_summary is not None:
         receipt["passive_arm_lock"] = passive_lock_summary
+        if passive_lock_summary.get("suppressed_large_motion") and reason in ("monitor_takeover", "max_policy_steps"):
+            locked_names = ",".join(passive_lock_summary["locked_arms"])
+            delta_mm = round(passive_lock_summary["max_suppressed_pos_delta_m"] * 1000.0)
+            note = (f" Note: locked passive arm ({locked_names}) had {delta_mm} mm motion suppressed; "
+                    "retry with that arm active or lock_passive_arm=false if bimanual coordination is needed.")
+            receipt["stop_detail"] = (receipt["stop_detail"] or "") + note
+    if delegation_mode is not None:
+        receipt["delegation_mode"] = delegation_mode
     if kinematic_enabled:
         receipt["kinematic_health"] = dict(
             stalled_chunks=stalled_chunks,

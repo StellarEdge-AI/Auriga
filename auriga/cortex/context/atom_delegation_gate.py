@@ -686,14 +686,17 @@ SYNERGY_TOOL_TEMPLATE = (
     "Delegate a continuous manipulation step or coarse grasp/transport phase to the dual-arm StellarVLA-Atom visuomotor "
     "policy (25 Hz native EE pose + gripper chunks). You remain the planner and spatial reasoner; Atom executes fluid "
     "visuomotor control from three-camera RGB and proprioception without reasoning, counting, reading, or checking its "
-    "own end state. Choose delegation_mode per call: 'whole_step' (default) hands over 1 to 7 ordered motions of a "
-    "complete manipulation step (the first motion plus up to 6 next_motions, switching on gripper close/open or "
-    "supervisor completion); 'coarse_handoff' delegates only the coarse grasp/lift or coarse transport phase and returns "
-    "control to you for millimetre-precision alignment, insertion, or placement with robot_action and geometry_query. "
+    "own end state. Choose delegation_mode per call: 'whole_step' (default and primary mode) hands over a complete "
+    "ordered manipulation step (first motion plus next_motions, up to 7 motions total — e.g. grasp then carry/place/"
+    "insert/release — switching on gripper close/open or supervisor completion); 'coarse_handoff' delegates a single "
+    "coarse grasp/lift or transport phase and returns immediately with handoff_state when you explicitly intend to "
+    "perform tight-clearance alignment, insertion, or computed placement yourself with robot_action and geometry_query. "
     "Task levels sent: {sent_desc} plus your sub_task (L2) and active per-arm motion sentence(s) (L1). "
     "An arm left out of a motion item is told 'Keep still'; with lock_passive_arm=true (default), the runtime "
     "kinematically locks that idle arm's pose and gripper to its motion-start state to prevent sympathetic drift and "
-    "reports suppressed deltas in receipt.passive_arm_lock. "
+    "reports suppressed deltas in receipt.passive_arm_lock — set lock_passive_arm=false for bimanual handoffs/"
+    "transfers where the holding arm must move to present or align the object for the active arm, or when either arm "
+    "may perform the reach. "
     "{post_close_desc}"
     "Memory: {memory_desc} Manual robot_action/robot_wait moves invalidate stale episodic keyframes automatically. "
     "Confidence & supervision: before executing, a calibrated confidence check may reject an out-of-distribution call "
@@ -702,19 +705,20 @@ SYNERGY_TOOL_TEMPLATE = (
     "step directly with robot_action). During execution, supervision_mode ('adaptive' default, 'every_chunk', or "
     "'terminal_only') checks physical subgoal progress every {every} steps (first non-collision takeover deferred until "
     "{min_takeover} steps; {streak} consecutive takeover verdict(s) stop the call), waking immediately on kinematic "
-    "stall, IK stress, or jaw slip, and verifying physical object stability before returning monitor_done. Each call may "
-    "use at most {fraction}% of the remaining native budget (up to {steps} steps per motion). "
-    "Scoped recovery: after monitor_takeover, safety_stop, or an imprecise result, inspect the returned RGB/state and "
-    "finish or adjust THAT step with robot_action (or switch to delegation_mode='coarse_handoff' for tight terminal "
-    "alignment); do NOT abandon policy delegation for other independent objects or subsequent subtasks."
+    "stall, IK stress, or jaw slip, and verifying physical seating/stability before monitor_done or after a whole_step "
+    "final gripper-open release (continuing if a mid-step regrip is still visibly in progress). Each call may use at "
+    "most {fraction}% of the remaining native budget (up to {steps} steps per motion). "
+    "Scoped recovery: after monitor_takeover, safety_stop, or an imprecise result, inspect the returned RGB/state "
+    "(including receipt.passive_arm_lock.suppressed_large_motion) and finish or adjust THAT step with robot_action or "
+    "a revised delegation; do NOT abandon policy delegation for other independent objects or subsequent subtasks."
 )
 
 SYNERGY_DEVELOPER_TEMPLATE = """
 ## Bi-modal System 2 <-> Atomic VLA synergy (StellarVLA-Atom)
 Combine robot_policy_delegate (fast closed-loop visuomotor execution) with robot_action + geometry_query (exact 3D precision and reasoning):
-- Use delegation_mode='whole_step' (default) to hand over 1..7 ordered motions (first motion + up to 6 next_motions) for fluid manipulation steps whose end state does not require reading, counting, or computed exact numbers.
-- Use delegation_mode='coarse_handoff' to delegate coarse grasp/lift (with automatic {post_close}-step post-close lift) or coarse transport, then finish tight-clearance insertion/alignment with robot_action + geometry_query.
-- lock_passive_arm=true (default) kinematically locks any idle ('Keep still') arm to its motion-start pose/gripper and reports suppressed deltas transparently in receipt.passive_arm_lock.
+- Prefer delegation_mode='whole_step' (default) with all ordered motions of the step (grasp + carry/place/insert/release via next_motions, up to 7 motions) for fluid manipulation steps whose end state does not require reading, counting, or computed exact numbers.
+- Use delegation_mode='coarse_handoff' only when a single grasp/lift (with automatic {post_close}-step post-close lift) or coarse transport genuinely completes the VLA phase before System 2 takes over for tight-clearance alignment/insertion with robot_action + geometry_query.
+- lock_passive_arm=true (default) locks any idle ('Keep still') arm to its motion-start pose/gripper (ideal when idle or holding a stationary fixture); pass lock_passive_arm=false for bimanual handoffs/transfers where the holding arm must move to meet the active arm. If receipt.passive_arm_lock.suppressed_large_motion is true, retry with the other arm active or lock_passive_arm=false.
 - If a call returns status='rejected', stop_reason='atom_low_confidence' (0 steps spent), read receipt.atom_mc and either precondition the pose with robot_action before re-delegating or do that step with robot_action.
 - Scoped recovery: if monitor_takeover, safety_stop, or an imprecise end state occurs, inspect the final observation and finish/correct THAT step yourself; keep using robot_policy_delegate for independent objects and later subtasks where it is effective. Always verify physical seating/stability before moving on.
 """
@@ -749,14 +753,17 @@ FIELD_HELP_L1_SYNERGY = {
         "('close', 'open', or 'none'). No artificial hold item is needed."
     ),
     "delegation_mode": (
-        "Optional mode controlling collaboration scope (default 'whole_step'): 'whole_step' delegates a complete "
-        "1..7-motion manipulation step end-to-end; 'coarse_handoff' delegates coarse grasp/lift or transport and hands "
-        "control back to System 2 for precision terminal alignment with robot_action."
+        "Optional mode controlling collaboration scope (default 'whole_step'): 'whole_step' (primary) delegates a "
+        "complete 1..7-motion manipulation step end-to-end with terminal release verification; 'coarse_handoff' "
+        "delegates a single coarse grasp/lift or transport phase (bounded to one motion budget) and returns "
+        "immediately with handoff_state for System 2 precision terminal alignment with robot_action."
     ),
     "lock_passive_arm": (
         "Optional boolean (default true). When true and a motion leaves one arm idle ('Keep still'), kinematically clamps "
         "the idle arm's EE pose and gripper to its motion-start state (0 m sympathetic drift) and logs suppressed deltas "
-        "in receipt.passive_arm_lock. Set false only when unconstrained dual-arm compliance is desired."
+        "in receipt.passive_arm_lock (including suppressed_large_motion >= 0.08 m). Set false for bimanual handoffs/"
+        "transfers where the holding arm must move to present or align an object for the active arm, or when either arm "
+        "may perform the reach."
     ),
     "supervision_mode": (
         "Optional VLM supervisor cadence policy (default 'adaptive'): 'adaptive' skips redundant mid-flight VLM calls "

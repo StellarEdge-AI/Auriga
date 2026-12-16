@@ -7,7 +7,7 @@
     "task_plan_required": false,
     "lean_projection": true,
     "lean_projection_k": 1,
-    "lean_projection_block": 6,
+    "lean_projection_block": 10,
     "lean_compact": true,
     "wall_oss": true
   },

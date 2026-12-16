@@ -304,6 +304,10 @@ class P1PassiveLockMemoryAndConfidenceTests(DelegationFixture):
         self.assertIn("ik_stress", health["hazard_flags"])
         self.assertIn("aperture_slip", health["hazard_flags"])
         self.assertGreater(health["p_hazard"], 0.22)
+        # Rising confidence (q_raw > q_start_raw) clips q_drop_start at 0.0 so p_hazard never inflates:
+        h_flat = assess_chunk_health(stalled_rows, ["left"], q_raw=0.80, q_start_raw=0.80)
+        h_rise = assess_chunk_health(stalled_rows, ["left"], q_raw=0.80, q_start_raw=0.20)
+        self.assertEqual(h_flat["p_hazard"], h_rise["p_hazard"])
         # Velocity reversal detection across consecutive chunks:
         fwd_rows = [_make_row(left_xyz=(0.1 + 0.01 * i, 0.2, 0.3)) for i in range(8)]
         rev_rows = [_make_row(left_xyz=(0.17 - 0.01 * i, 0.2, 0.3)) for i in range(8)]
@@ -426,7 +430,7 @@ class P1PassiveLockMemoryAndConfidenceTests(DelegationFixture):
         for ex in spec.definition["inputSchema"]["examples"]:
             registry.validate("robot_policy_delegate", ex, role="actor")
 
-        # Execute a synergy call with 1 active arm and 1 idle arm -> passive arm locked transparently!
+        # Execute a synergy call with 1 active arm and 1 idle arm -> passive arm locked transparently (no double-clamp):
         class SwingingPolicy(GripperPolicy):
             def infer(self, capture_paths, instruction, task_instruction=None, task_levels=None):
                 res = super().infer(capture_paths, instruction, task_instruction, task_levels)
@@ -438,19 +442,89 @@ class P1PassiveLockMemoryAndConfidenceTests(DelegationFixture):
         policy = SwingingPolicy([(closing(5), [1.0] * 32)])
         harness, robot = self.harness(temporary(self), policy, wall_oss=dict(
             GRIP, atom_synergy=True, atom_lock_passive_arm=True,
+            atom_l1_min_motions=1, atom_l1_hold_steps=0,
             atom_l1_post_close_steps=0, atom_l1_physical_close_check=False,
             monitor_min_takeover_steps=48, monitor_adaptive=True, atom_kinematic_stall_guard=True,
         ))
         harness.tool_registry = create_registry((), runtime=harness)
         harness.delegate_monitor = FakeMonitor([])
-        # Populate robot_state link6 poses so fallback lock targets exist in FakeRobot:
+        # Store a robot_state artifact with right EE pose at [0.4, -0.2, 0.3] so passive-arm lock captures the real start target:
+        state_doc = dict(
+            arms=dict(
+                left=dict(ee_pose=dict(position_m=[0.1, 0.2, 0.3], quaternion_xyzw=[0.0, 0.0, 0.0, 1.0]),
+                          gripper=dict(opening_normalized=1.0)),
+                right=dict(ee_pose=dict(position_m=[0.4, -0.2, 0.3], quaternion_xyzw=[0.0, 0.0, 0.0, 1.0]),
+                           gripper=dict(opening_normalized=1.0)),
+            )
+        )
+        harness.latest["robot_state_ref"] = harness.store.put_artifact(
+            json.dumps(state_doc).encode(), "robot_state", "application/json", "actor",
+        )
+        # Verify EEChunkAction receives raw unclamped rows alongside locked_arms/locked_arm_targets (single clamp in
+        # execute_ee_chunk, never double-clamped in delegation.py):
+        seen_actions = []
+        orig_execute = harness.execute
+        def spy_execute(action, correlation, **kw):
+            seen_actions.append(action)
+            return orig_execute(action, correlation, **kw)
+        harness.execute = spy_execute
         resp = self.delegate(
             harness, call="syn1", sub_task=SUB, left_arm_motion=GRASP,
             **ends("close"), delegation_mode="coarse_handoff", lock_passive_arm=True, supervision_mode="adaptive",
         )
         receipt = resp.data["receipt"]
         self.assertEqual(receipt["stop_reason"], "motions_done")
+        self.assertEqual(receipt["delegation_mode"], "coarse_handoff")
         self.assertIn("kinematic_health", receipt)
+        self.assertIn("handoff_state", receipt)
+        self.assertIn("passive_arm_lock", receipt)
+        self.assertEqual(receipt["passive_arm_lock"]["locked_arms"], ["right"])
+        self.assertGreater(receipt["passive_arm_lock"]["clamped_rows"], 0)
+        self.assertGreater(receipt["passive_arm_lock"]["max_suppressed_pos_delta_m"], 0.20)
+        self.assertTrue(receipt["passive_arm_lock"]["suppressed_large_motion"])
+        # Raw rows passed to EEChunkAction still carry the 0.65 swing so execute_ee_chunk clamps once with true delta:
+        self.assertEqual(seen_actions[0]["locked_arms"], ["right"])
+        self.assertAlmostEqual(seen_actions[0]["actions"][0]["right_ee_pose"][0], 0.65, places=5)
+        # Verify output_contracts matches emitted synergy receipt fields (no stale oscillatory_chunks):
+        from auriga.runtime.tools.output_contracts import DELEGATION_RECEIPT
+        rprops = DELEGATION_RECEIPT["properties"]
+        self.assertIn("delegation_mode", rprops)
+        self.assertIn("handoff_state", rprops)
+        self.assertIn("vel_flip_chunks", rprops["kinematic_health"]["description"])
+        self.assertIn("max_p_hazard", rprops["kinematic_health"]["description"])
+        self.assertNotIn("oscillatory_chunks", rprops["kinematic_health"]["description"])
+
+    def test_terminal_open_goal_aware_verification_branches(self):
+        from test_policy_delegation import CameraRobot
+        # 1. Final 'open' with goal-aware terminal check returning 'takeover' -> stops as monitor_takeover (not false motions_done)
+        opening = lambda at: [0.0] * at + [1.0] * (32 - at)
+        policy1 = GripperPolicy([(opening(5), [1.0] * 32)])
+        harness1, _ = self.harness(temporary(self), policy1, robot_class=CameraRobot, wall_oss=dict(
+            GRIP, atom_synergy=True, atom_l1_min_motions=1, atom_l1_hold_steps=0,
+            atom_l1_post_close_steps=0, atom_l1_physical_close_check=False,
+            monitor_goal_aware=True, monitor_adaptive=True, monitor_min_takeover_steps=48,
+        ))
+        harness1.tool_registry = create_registry((), runtime=harness1)
+        harness1.delegate_monitor = FakeMonitor(["takeover"])
+        r1 = self.delegate(harness1, call="to1", sub_task=SUB, left_arm_motion="Place object and release.",
+                           **ends("open"), delegation_mode="whole_step").data["receipt"]
+        self.assertEqual(r1["stop_reason"], "monitor_takeover")
+        self.assertEqual(r1["monitor"]["verdicts"]["takeover"], 1)
+
+        # 2. Final 'open' with terminal check returning 'normal' (mid-task regrip) continues to next chunk, then 'done' -> motions_done!
+        policy2 = GripperPolicy([(opening(5), [1.0] * 32), (opening(5), [1.0] * 32)])
+        harness2, _ = self.harness(temporary(self), policy2, robot_class=CameraRobot, wall_oss=dict(
+            GRIP, atom_synergy=True, atom_l1_min_motions=1, atom_l1_hold_steps=0,
+            atom_l1_post_close_steps=0, atom_l1_physical_close_check=False,
+            monitor_goal_aware=True, monitor_adaptive=True, monitor_min_takeover_steps=48,
+        ))
+        harness2.tool_registry = create_registry((), runtime=harness2)
+        harness2.delegate_monitor = FakeMonitor(["normal", "done"])
+        r2 = self.delegate(harness2, call="to2", sub_task=SUB, left_arm_motion="Turn nut onto screw and release.",
+                           **ends("open"), delegation_mode="whole_step").data["receipt"]
+        self.assertEqual(r2["stop_reason"], "motions_done")
+        self.assertEqual(r2["inference_calls"], 2)
+        self.assertIn("confirmed seated/done", r2["stop_detail"])
 
 
 if __name__ == "__main__":

@@ -277,8 +277,10 @@ def assess_chunk_health(rows, active_arms, *, chunk_ik=None, robot_state_before=
             hazards.append("confidence_drop")
 
     # S3b compact 7-feature active-arm hazard probability (falls back to neutral MC means if unscored -> S2b physics).
+    # Clip q_drop_start at 0.0 (matching S3b training definition max(0, q_start - q)): rising confidence never inflates hazard.
     logit_q_val = _logit(q_raw) if q_raw is not None else 0.9817
-    q_drop_start = (float(q_start_raw) - float(q_raw)) if (q_start_raw is not None and q_raw is not None) else 0.0984
+    q_drop_start = (max(0.0, float(q_start_raw) - float(q_raw))
+                    if (q_start_raw is not None and q_raw is not None) else 0.0984)
     min_straight = min(straightnesses.values()) if straightnesses else 0.6297
     jaw_anom = 1.0 if (aperture_slip or empty_close) else 0.0
     err_val = meas_err_m if meas_err_m is not None else 0.0091

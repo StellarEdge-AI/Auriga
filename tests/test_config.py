@@ -1151,6 +1151,17 @@ class RoboColiseumSharedFieldSnapshotTests(unittest.TestCase):
     # of a checkout without the judge (tests/test_atom_mc_unset_identity.py).
     CONFIDENCE = (('wall_oss', 'atom_mc_min_probability'), ('wall_oss', 'atom_mc_prompt'),
                   ('wall_oss', 'atom_mc_gate_inferences'))
+    # Optional Synergy-v3 P0/P1 fields: omitted at their defaults so existing snapshots stay byte-identical.
+    SYNERGY = (('features', 'task_plan_required'), ('images', 'trim_mode'),
+               ('wall_oss', 'atom_synergy'), ('wall_oss', 'atom_lock_passive_arm'),
+               ('wall_oss', 'atom_invalidate_memory_on_manual_action'),
+               ('wall_oss', 'atom_mc_remaining_steps_mode'), ('wall_oss', 'atom_mc_remaining_steps_cap'),
+               ('wall_oss', 'atom_mc_calibration_temperature'), ('wall_oss', 'atom_mc_calibration_bias'),
+               ('wall_oss', 'atom_mc_soft_warn_probability'), ('wall_oss', 'atom_dynamic_replan_min_steps'),
+               ('wall_oss', 'atom_kinematic_stall_guard'), ('wall_oss', 'monitor_min_takeover_steps'),
+               ('wall_oss', 'monitor_adaptive'), ('wall_oss', 'monitor_max_skip_chunks'),
+               ('wall_oss', 'monitor_goal_aware'), ('wall_oss', 'monitor_reasoning_effort'),
+               ('wall_oss', 'monitor_max_tokens'))
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -1159,7 +1170,7 @@ class RoboColiseumSharedFieldSnapshotTests(unittest.TestCase):
 
     def test_the_rule_covers_exactly_the_shared_fields_in_every_environment(self):
         from auriga.core.config import OMITTED_DEFAULT_FIELDS, OMITTED_DEFAULT_SECTIONS, POLICY_CONFIG_KEPT_DEFAULTS
-        self.assertEqual(OMITTED_DEFAULT_FIELDS, {key: None for key in (*self.DEFAULTS, *self.CONFIDENCE)})
+        self.assertEqual(OMITTED_DEFAULT_FIELDS, {key: None for key in (*self.DEFAULTS, *self.CONFIDENCE, *self.SYNERGY)})
         self.assertEqual({name: carried for name, (_, carried) in OMITTED_DEFAULT_SECTIONS.items()},
                          {'robocasa': None, 'robocoliseum': 'robocoliseum', 'storage': None})
         self.assertEqual(POLICY_CONFIG_KEPT_DEFAULTS, ('storage', 'model.route_failover'))
@@ -1199,8 +1210,8 @@ class RoboColiseumSharedFieldSnapshotTests(unittest.TestCase):
                 # the unused agent and robocasa sections.
                 previous = Section.to_dict(config)
                 previous.pop('agent'), previous.pop('robocasa')
-                # The confidence fields did not exist then: omitted at their defaults, the file keeps those bytes.
-                for section, key in self.CONFIDENCE:
+                # The confidence and synergy fields did not exist then: omitted at their defaults, the file keeps those bytes.
+                for section, key in (*self.CONFIDENCE, *self.SYNERGY):
                     previous[section].pop(key)
                 self.assertEqual(json.dumps(kept, indent=2), json.dumps(previous, indent=2))
                 self.assertEqual(kept['storage'], config.storage.to_dict())
