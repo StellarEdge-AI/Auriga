@@ -441,6 +441,13 @@ def _initial_grippers(harness):
     return values
 
 
+def _mc_gated(settings, index):
+    """Whether inference ``index`` of a call may be rejected by atom_mc_min_probability
+    (wall_oss.atom_mc_gate_inferences: None = every inference, N = the first N only)."""
+    gate = getattr(settings, "atom_mc_gate_inferences", None)
+    return gate is None or index < gate
+
+
 def _mc_record(index, prediction, current, settings, tracker, motion_index, atom_updates):
     """Receipt record of one scored Atom inference (wall_oss.atom_mc_min_probability set): its q_l2, whether the scored
     prompt carried the Global Task (L3), whether it carried an Atom Task (L1) and the 1-based position of that L1 in the
@@ -466,7 +473,8 @@ def _mc_record(index, prediction, current, settings, tracker, motion_index, atom
     else:
         l1_motion = 1
     q = prediction["q_l2"]
-    return dict(index=index, q_l2=q, below_threshold=q < settings.atom_mc_min_probability, l3_sent=l3_sent,
+    return dict(index=index, q_l2=q, below_threshold=q < settings.atom_mc_min_probability and _mc_gated(settings, index),
+                l3_sent=l3_sent,
                 l1_sent=l1_sent, l1_motion=l1_motion, sim_frame=prediction.get("sim_frame"))
 
 
@@ -651,7 +659,7 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
                 prediction=prediction)).encode(), "policy_prediction", "application/json", "observer")
             if mc_log is not None:
                 mc_log.append(_mc_record(index, prediction, current, settings, tracker, motion_index, atom_updates))
-            if threshold is not None and q < threshold:
+            if threshold is not None and q < threshold and _mc_gated(settings, index):
                 inferences.append(dict(index=index, sim_frame=prediction.get("sim_frame"),
                                        chunk_length=prediction.get("chunk_length"), q_l2=q, executed_rows=0))
                 final_observation = harness.latest["observation_id"]
@@ -890,6 +898,8 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
     if mc_log is not None:
         scores = [item["q_l2"] for item in mc_log]
         receipt["atom_mc"] = dict(min_probability=settings.atom_mc_min_probability,
+                                  **({"gate_inferences": settings.atom_mc_gate_inferences}
+                                     if getattr(settings, "atom_mc_gate_inferences", None) is not None else {}),
                                   prompt=getattr(settings, "atom_mc_prompt", "l2_only"), inferences=mc_log,
                                   q_l2_first=scores[0] if scores else None, q_l2_min=min(scores) if scores else None,
                                   q_l2_last=scores[-1] if scores else None)

@@ -1149,7 +1149,8 @@ class RoboColiseumSharedFieldSnapshotTests(unittest.TestCase):
                                               'primary_probe_interval_s': 600, 'retry_delay_cap_s': 5}}
     # wall_oss fields of the Atom confidence judge: omitted at their defaults as well, so that snapshots keep the keys
     # of a checkout without the judge (tests/test_atom_mc_unset_identity.py).
-    CONFIDENCE = (('wall_oss', 'atom_mc_min_probability'), ('wall_oss', 'atom_mc_prompt'))
+    CONFIDENCE = (('wall_oss', 'atom_mc_min_probability'), ('wall_oss', 'atom_mc_prompt'),
+                  ('wall_oss', 'atom_mc_gate_inferences'))
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()

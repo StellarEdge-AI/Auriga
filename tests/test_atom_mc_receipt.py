@@ -76,6 +76,38 @@ class ReceiptCheck(DelegationFixture):
         self.assertEqual([i["index"] for i in finished["inferences"]], [i["index"] for i in mc["inferences"]])
         self.assertEqual(len(robot.received), 2)
 
+    def test_gate_inferences_limits_rejection_to_the_leading_inferences(self):
+        # First inference only: a later low score is recorded and executed, not rejected.
+        policy = ScoredPolicy([0.8, 0.1, 0.2])
+        harness, robot = self.harness(temporary(self), policy, wall_oss=dict(
+            adapter="atom", replan_steps=16, atom_mc_min_probability=0.5, atom_mc_gate_inferences=1))
+        receipt = self.delegate(harness, instruction=STEP, max_policy_steps=48).data["receipt"]
+        self.assertEqual((receipt["stop_reason"], receipt["inference_calls"], receipt["policy_steps_used"]),
+                         ("max_policy_steps", 3, 48))
+        mc = receipt["atom_mc"]
+        self.assertEqual((mc["min_probability"], mc["gate_inferences"]), (0.5, 1))
+        self.assertEqual([item["below_threshold"] for item in mc["inferences"]], [False, False, False])
+        self.assertEqual(len(robot.received), 3)
+        # A low first score still rejects the call before anything is executed.
+        policy = ScoredPolicy([0.1, 0.9])
+        harness, robot = self.harness(temporary(self), policy, wall_oss=dict(
+            adapter="atom", replan_steps=16, atom_mc_min_probability=0.5, atom_mc_gate_inferences=1))
+        receipt = self.delegate(harness, instruction=STEP, max_policy_steps=48).data["receipt"]
+        self.assertEqual((receipt["stop_reason"], receipt["inference_calls"], receipt["policy_steps_used"]),
+                         ("atom_low_confidence", 1, 0))
+        self.assertEqual([item["below_threshold"] for item in receipt["atom_mc"]["inferences"]], [True])
+        self.assertEqual(len(robot.received), 0)
+
+    def test_gate_inferences_option(self):
+        self.assertIsNone(Config().wall_oss.atom_mc_gate_inferences)
+        self.assertNotIn("atom_mc_gate_inferences", Config().to_dict()["wall_oss"])
+        ok = Config.from_dict(dict(wall_oss=dict(adapter="atom", atom_mc_min_probability=0.1, atom_mc_gate_inferences=1)))
+        self.assertEqual(ok.to_dict()["wall_oss"]["atom_mc_gate_inferences"], 1)
+        for bad in (dict(adapter="atom", atom_mc_gate_inferences=1),
+                    dict(adapter="atom", atom_mc_min_probability=0.1, atom_mc_gate_inferences=0)):
+            with self.subTest(bad=bad), self.assertRaises(ConfigError):
+                Config.from_dict(dict(wall_oss=bad))
+
     def test_as_sent_is_forwarded_and_l3_sent_is_recorded(self):
         policy = ScoredPolicy([0.9, 0.7], l3_sent=True)
         harness, _ = self.harness(temporary(self), policy, wall_oss=dict(
