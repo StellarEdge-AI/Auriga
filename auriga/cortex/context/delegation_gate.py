@@ -1,34 +1,53 @@
-"""Delegation gate for whole-subtask policy delegation: when the actor should hand over to WALL-OSS.
+"""Delegation gates for policy delegation: cleanly decoupled WALL-OSS and StellarVLA-Atom modes.
 
 The gate is prompt-level only. The actor decides from the tool description and
 the startup guidance; the Harness never routes on its behalf. ``wall_oss.gate``
-selects the text:
+selects one of the modular gate specifications in ``GATE_SPECS``:
 
-* ``none`` (default): a neutral description of the mechanism and no guidance.
-  The actor may omit ``instruction`` (the native task instruction is sent) and
-  chooses ``max_policy_steps`` (default ``wall_oss.default_policy_steps``, at
-  most ``wall_oss.max_policy_steps``). No supervisor runs.
-* ``pickplace_v9``: the actor writes the policy instruction itself: the native
+WALL-OSS (``adapter = "wallx"``, ``replan_steps = 16``, fresh keyframe memory per call):
+* ``none`` (default): raw unsupervised mechanism — neutral description, no
+  startup guidance, optional ``instruction`` (native task instruction by
+  default), actor-chosen ``max_policy_steps`` (default
+  ``wall_oss.default_policy_steps``, at most ``wall_oss.max_policy_steps`` =
+  400), no supervisor.
+* ``naive_atomic_v1``: fair untuned open-source atomic baseline — single
+  plain-English atomic or single-object manipulation ``instruction`` (native
+  input only; zero 9-round heuristics, zero identical-object/position rules,
+  zero whole-episode native-task escape hatch), per-call budget bounded by
+  ``wall_oss.call_budget_fraction`` (0.8) and ``wall_oss.call_budget_max_steps``
+  (e.g. 400), and a basic fixed-cadence camera completion/stall monitor
+  (``wall_oss.monitor_every_chunks`` = 4 chunks = 64 steps,
+  ``wall_oss.monitor_takeover_consecutive`` = 1, standard ``progress_monitor``
+  with ``goal_aware=False``, no passive-arm lock, no confidence engine) solely
+  so the stop-head-free VLA stops when the step finishes.
+* ``pickplace_v9``: historical tuned WALL-OSS mode — actor writes the native
   task instruction for the whole rest of the task when no decision is needed in
   between, otherwise the complete action on one object (or on the objects the
   task instruction handles together); never a fragment or a correction. The
-  description keeps only facts about the policy (closed loop, trained on whole
-  tasks, no reading or reasoning, empty memory), the instruction format and the
-  instant-fail-rule step, with no concrete examples. The actor does not choose a
-  budget: a call may use at most ``wall_oss.call_budget_fraction`` of the
-  episode's remaining native budget (at most ``wall_oss.call_budget_max_steps``),
-  so a failed call leaves the actor a reserve, and the same step may be
-  re-issued once. A camera supervisor (runtime/policy/progress_monitor.py)
-  checks the call every ``wall_oss.monitor_every_chunks`` chunks with the head
-  camera at the call start and at the last few checks, the current three
-  cameras and the budget used, and ends the call when the subtask is done
-  (``monitor_done``) or after ``wall_oss.monitor_takeover_consecutive``
-  checks in a row find that progress is not as expected (``monitor_takeover``).
+  actor does not choose a budget: a call may use at most
+  ``wall_oss.call_budget_fraction`` of the episode's remaining native budget
+  (at most ``wall_oss.call_budget_max_steps`` = 2000), and the camera
+  supervisor checks every ``wall_oss.monitor_every_chunks`` chunks (64 steps),
+  ending on ``monitor_done`` or after ``wall_oss.monitor_takeover_consecutive``
+  checks in a row without expected progress (``monitor_takeover``).
+
+StellarVLA-Atom (``adapter = "atom"``; texts live in ``atom_delegation_gate.py``):
+* ``atom_levels_v1``: actor-chosen Global/Sub/Atom task levels.
+* ``atom_l3l2_v1``: single instruction sent as Atom's Sub Task under L3.
+* ``atom_l1_v1`` (and with ``wall_oss.atom_synergy = true``): structured per-arm
+  motion lists with gripper-event transitions, and optional Synergy v3 +
+  Confidence Engine controls.
 
 Every delegation and its outcome are logged by runtime/policy/delegation.py so
-the quality of the gate can be measured offline.
+the quality of each gate can be measured offline.
 """
+from dataclasses import dataclass
+
 from . import atom_delegation_gate
+
+# ---------------------------------------------------------------------------
+# WALL-OSS gate texts (adapter="wallx"; StellarVLA-Atom texts stay in atom_delegation_gate.py)
+# ---------------------------------------------------------------------------
 
 MECHANISM = (
     "Delegate a whole subtask to the WALL-OSS-1.0-lite vision-language-action policy (dual-arm, native "
@@ -37,6 +56,35 @@ MECHANISM = (
     "a policy error or timeout, a rejected/failed chunk or a safety stop. Control then returns to you with a "
     "compact receipt and the final observation. Every executed row is one official native step from the "
     "episode budget; the receipt never reports task success.")
+
+NAIVE_ATOMIC_V1 = (
+    "Delegate one atomic or single-object manipulation step to the WALL-OSS-1.0-lite visuomotor policy "
+    "(dual-arm closed-loop control from the current camera images and end-effector poses; policy memory is "
+    "empty at every call). "
+    "Instruction: write one short plain-English manipulation command describing a single atomic or "
+    "single-object step (for example, grasping, moving, or placing an object). "
+    "Stopping: the policy has no built-in stop head, so every {every} policy steps a camera monitor checks "
+    "the images since the call started and ends the call when the step looks done (stop_reason monitor_done) "
+    "or after {streak} consecutive check(s) without expected progress (stop_reason monitor_takeover); "
+    "otherwise a call may use at most {fraction}% of the episode's remaining native step budget (and at most "
+    "{steps} steps); you do not choose a budget. "
+    "Control then returns to you with a compact receipt (steps used, stop reason, IK failures) and the final "
+    "observation; every executed row spends one official native step. Inspect the returned observation "
+    "yourself before deciding the next step.")
+
+DEVELOPER_NAIVE_ATOMIC_V1 = """
+## Atomic policy delegation (WALL-OSS)
+robot_policy_delegate hands both arms to the WALL-OSS-1.0-lite visuomotor policy (closed-loop from current camera images and end-effector poses, fresh memory on every call). Pass one plain-English atomic or single-object manipulation command (e.g. grasping, moving, or placing an object). Because the policy has no stop head, a camera monitor checks every {every} policy steps and ends the call when the step looks done (monitor_done) or after {streak} consecutive check(s) without expected progress (monitor_takeover); otherwise a call uses at most {fraction}% of the remaining native step budget (at most {steps} steps). Inspect the returned observation yourself before deciding the next step.
+"""
+
+NAIVE_ATOMIC_V1_FIELD_HELP = {"instruction": (
+    "Required. One short plain-English atomic or single-object manipulation command sent verbatim to the "
+    "policy, 1..2000 characters (e.g. grasping, moving, or placing an object).")}
+
+NAIVE_ATOMIC_V1_EXAMPLES = [dict(
+    observation_id="obs_1",
+    instruction="<one plain-English atomic or single-object manipulation command>",
+    subtask_note="<which atomic step is delegated and its expected end state>")]
 
 PICKPLACE_V9 = (
     "Hand both arms to a low-level visuomotor policy (WALL-OSS). It runs closed-loop from the current camera images and "
@@ -79,17 +127,63 @@ PICKPLACE_V9_EXAMPLES = [dict(observation_id="obs_1",
                               instruction="<one plain command in the style of the native task instruction>",
                               subtask_note="<which step this is and the expected end state>")]
 
-GATES = ("none", "pickplace_v9", "atom_levels_v1", "atom_l3l2_v1", "atom_l1_v1")
+
+# ---------------------------------------------------------------------------
+# Modular gate registry (single source of truth for WALL-OSS & Atom gate capabilities)
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class GateSpec:
+    """Declarative capability specification for one ``wall_oss.gate`` mode."""
+    name: str
+    family: str  # "wallx" (plain-instruction WALL-OSS modes) or "atom" (hierarchical StellarVLA-Atom modes)
+    supervised: bool
+    fixed_budget: bool
+    requires_instruction: bool
+    level_fields: bool = False
+    motions_only: bool = False
+
+
+GATE_SPECS = {
+    spec.name: spec
+    for spec in (
+        GateSpec("none", family="wallx", supervised=False, fixed_budget=False, requires_instruction=False),
+        GateSpec("naive_atomic_v1", family="wallx", supervised=True, fixed_budget=True, requires_instruction=True),
+        GateSpec("pickplace_v9", family="wallx", supervised=True, fixed_budget=True, requires_instruction=True),
+        GateSpec(atom_delegation_gate.GATE, family="atom", supervised=True, fixed_budget=True,
+                 requires_instruction=False, level_fields=True, motions_only=False),
+        GateSpec(atom_delegation_gate.GATE_L3L2, family="atom", supervised=True, fixed_budget=True,
+                 requires_instruction=True, level_fields=False, motions_only=False),
+        GateSpec(atom_delegation_gate.GATE_L1, family="atom", supervised=True, fixed_budget=True,
+                 requires_instruction=False, level_fields=True, motions_only=True),
+    )
+}
+
+GATES = tuple(GATE_SPECS)
+WALLX_GATES = tuple(name for name, spec in GATE_SPECS.items() if spec.family == "wallx")
+ATOM_GATES = tuple(name for name, spec in GATE_SPECS.items() if spec.family == "atom")
 # Gates with the camera supervisor (runtime/policy/progress_monitor.py) and a call budget fixed by the run
-# (max_policy_steps not published, a supplied value ignored). The StellarVLA-Atom gates atom_levels_v1 (actor-chosen task
-# levels), atom_l3l2_v1 (one instruction as the Sub Task) and atom_l1_v1 (single arm motions, only where needed) keep all
-# of their text in atom_delegation_gate.py.
-SUPERVISED_GATES = ("pickplace_v9", "atom_levels_v1", "atom_l3l2_v1", "atom_l1_v1")
+# (max_policy_steps not published, a supplied value ignored). The StellarVLA-Atom gates keep all of their text
+# in atom_delegation_gate.py.
+SUPERVISED_GATES = tuple(name for name, spec in GATE_SPECS.items() if spec.supervised)
+
+
+def gate_spec(gate):
+    """Return the ``GateSpec`` for ``gate``, or None for an unknown gate name."""
+    return GATE_SPECS.get(gate)
 
 
 def _render(template, steps, every, streak, fraction):
     return template.replace("{fraction}", str(int(round(fraction * 100)))).format(steps=steps, every=every,
                                                                                  streak=streak)
+
+
+def naive_atomic_v1(steps=400, every=64, streak=1, fraction=0.8):
+    return _render(NAIVE_ATOMIC_V1, steps, every, streak, fraction)
+
+
+def developer_naive_atomic_v1(steps=400, every=64, streak=1, fraction=0.8):
+    return _render(DEVELOPER_NAIVE_ATOMIC_V1, steps, every, streak, fraction)
 
 
 def pickplace_v9(steps=2000, every=64, streak=1, fraction=0.8):
@@ -102,7 +196,8 @@ def developer_pickplace_v9(steps=2000, every=64, streak=1, fraction=0.8):
 
 def supervised(gate):
     """Whether calls at this gate run under the camera supervisor."""
-    return gate in SUPERVISED_GATES
+    spec = GATE_SPECS.get(gate)
+    return bool(spec and spec.supervised)
 
 
 def tool_description(gate, call_budget=2000, monitor_every=64, monitor_streak=1, call_fraction=0.8,
@@ -114,6 +209,8 @@ def tool_description(gate, call_budget=2000, monitor_every=64, monitor_streak=1,
     wall_oss.atom_l1_whole_step_narrow_own]]]]]]]]); used by the Atom gates only (atom_per_call_omit changes the input
     schema and field help only, see ``field_help``; the last two elements exist only while whole-step / its narrowed
     own-step clause are in force, see ``atom_settings``)."""
+    if gate == "naive_atomic_v1":
+        return naive_atomic_v1(call_budget, monitor_every, monitor_streak, call_fraction)
     if gate == "pickplace_v9":
         return pickplace_v9(call_budget, monitor_every, monitor_streak, call_fraction)
     if gate == atom_delegation_gate.GATE:
@@ -159,11 +256,12 @@ def synergy_min_takeover(atom):
 
 def fixed_budget(gate):
     """Whether the run fixes the per-call budget (max_policy_steps is then not published and is ignored)."""
-    return supervised(gate)
+    spec = GATE_SPECS.get(gate)
+    return bool(spec and spec.fixed_budget)
 
 
 def call_budget(settings, native_remaining=None, motions=1):
-    """The per-call budget the run fixes, or None when the actor chooses max_policy_steps. pickplace_v9:
+    """The per-call budget the run fixes, or None when the actor chooses max_policy_steps. Supervised gates:
     wall_oss.call_budget_fraction of the episode's remaining native budget, at most wall_oss.call_budget_max_steps.
     ``motions`` (wall_oss.atom_level_updates = gripper): a call with n motion items may use n times the single-motion
     cap, still within the same share of the remaining budget."""
@@ -181,19 +279,22 @@ def published_budget(settings):
 
 
 def requires_instruction(gate):
-    """Gates at which the actor must write the policy instruction itself (atom_levels_v1 sends level fields instead)."""
-    return gate in ("pickplace_v9", atom_delegation_gate.GATE_L3L2)
+    """Gates at which the actor must write the policy instruction itself (atom_levels_v1 / atom_l1_v1 send level fields instead)."""
+    spec = GATE_SPECS.get(gate)
+    return bool(spec and spec.requires_instruction)
 
 
 def level_fields(gate):
     """Whether the actor writes Atom task levels (sub_task, left_arm_motion, right_arm_motion; at atom_l1_v1 the two arm
     motions only) instead of instruction."""
-    return gate in (atom_delegation_gate.GATE, atom_delegation_gate.GATE_L1)
+    spec = GATE_SPECS.get(gate)
+    return bool(spec and spec.level_fields)
 
 
 def motions_only(gate):
     """Whether every call must give all levels: a Sub Task and an arm motion (atom_l1_v1)."""
-    return gate == atom_delegation_gate.GATE_L1
+    spec = GATE_SPECS.get(gate)
+    return bool(spec and spec.motions_only)
 
 
 def field_help(gate, updates="fixed", per_call_omit=True, min_motions=1, hold=0, whole_step=False, synergy=False):
@@ -204,6 +305,10 @@ def field_help(gate, updates="fixed", per_call_omit=True, min_motions=1, hold=0,
     a hold item); ``whole_step`` (wall_oss.atom_l1_whole_step in force): the two arm fields without the grasp /
     withdrawal examples and the next_motions hold sentence for a step of a single motion; ``synergy``:
     wall_oss.atom_synergy."""
+    if gate == "naive_atomic_v1":
+        return dict(NAIVE_ATOMIC_V1_FIELD_HELP)
+    if gate == "pickplace_v9":
+        return dict(PICKPLACE_V9_FIELD_HELP)
     if gate == atom_delegation_gate.GATE:
         return dict(atom_delegation_gate.FIELD_HELP)
     if gate == atom_delegation_gate.GATE_L3L2:
@@ -225,10 +330,14 @@ def field_help(gate, updates="fixed", per_call_omit=True, min_motions=1, hold=0,
         if whole_step and updates == "gripper" and min_motions == 2 and hold:
             help_l1 = atom_delegation_gate.field_help_l1_whole(help_l1)
         return help_l1
-    return dict(PICKPLACE_V9_FIELD_HELP) if gate == "pickplace_v9" else {}
+    return {}
 
 
 def examples(gate, updates="fixed", min_motions=1, hold=0, whole_step=False, synergy=False):
+    if gate == "naive_atomic_v1":
+        return [dict(item) for item in NAIVE_ATOMIC_V1_EXAMPLES]
+    if gate == "pickplace_v9":
+        return [dict(item) for item in PICKPLACE_V9_EXAMPLES]
     if gate == atom_delegation_gate.GATE:
         return [dict(item) for item in atom_delegation_gate.EXAMPLES]
     if gate == atom_delegation_gate.GATE_L3L2:
@@ -244,7 +353,7 @@ def examples(gate, updates="fixed", min_motions=1, hold=0, whole_step=False, syn
             return [dict(item) for item in atom_delegation_gate.EXAMPLES_L1_GRIPPER_MIN2]
         return [dict(item) for item in (atom_delegation_gate.EXAMPLES_L1_GRIPPER if updates == "gripper"
                                         else atom_delegation_gate.EXAMPLES_L1)]
-    return [dict(item) for item in PICKPLACE_V9_EXAMPLES] if gate == "pickplace_v9" else None
+    return None
 
 
 def _atom_l1_gripper(settings):
@@ -326,11 +435,14 @@ def atom_settings(settings):
 
 def developer_instructions(config):
     """Startup guidance appended to the actor instructions, or empty."""
-    if not config.features.wall_oss or config.wall_oss.gate not in SUPERVISED_GATES:
+    if not config.features.wall_oss or not supervised(config.wall_oss.gate):
         return ""
     if "robot_policy_delegate" in config.features.disabled_tools:
         return ""
     settings = config.wall_oss
+    if settings.gate == "naive_atomic_v1":
+        return developer_naive_atomic_v1(published_budget(settings), monitor_steps(settings),
+                                         settings.monitor_takeover_consecutive, settings.call_budget_fraction)
     if settings.gate == atom_delegation_gate.GATE:
         return atom_delegation_gate.developer_text(published_budget(settings), monitor_steps(settings),
                                                    settings.monitor_takeover_consecutive, settings.call_budget_fraction,

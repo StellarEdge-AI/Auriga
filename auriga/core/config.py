@@ -719,21 +719,24 @@ class WallOssConfig(Section):
     timeout_s: float = option(60.0, minimum=1.0, maximum=600.0)
     chunk_timeout_s: float = option(120.0, minimum=1.0, maximum=300.0)
     ik_failure_stop_steps: int | None = option(16, minimum=1, maximum=50)
-    # Delegation gate (cortex/context/delegation_gate.py): 'none' = neutral description, actor-chosen budget, no
-    # supervisor; 'pickplace_v9' = actor-written instruction, budget fixed by the run, camera supervisor;
-    # 'atom_levels_v1' (adapter atom, instruction_levels model_choice; text in cortex/context/atom_delegation_gate.py) =
-    # the actor chooses Atom's Sub Task / per-arm Atom Task texts, budget and supervisor as pickplace_v9;
-    # 'atom_l3l2_v1' (adapter atom, instruction_levels l3_l2; same file) = the actor writes one instruction, sent as Atom's
-    # Sub Task under the native task instruction, budget and supervisor as pickplace_v9;
-    # 'atom_l1_v1' (adapter atom, instruction_levels model_choice; same file) = the actor plans and hands every simple
-    # arm motion to the policy, one motion per call, each sent with all three levels (native task instruction, the
-    # actor's Sub Task, per-arm Atom Task; without the native task instruction under atom_global_task omit).
-    gate: str = option('none', choices=('none', 'pickplace_v9', 'atom_levels_v1', 'atom_l3l2_v1', 'atom_l1_v1'))
-    # pickplace_v9: a call may use at most call_budget_fraction of the episode's remaining native budget (the actor keeps
-    # the rest as a reserve), and at most call_budget_max_steps steps.
+    # Delegation gate (cortex/context/delegation_gate.py):
+    # WALL-OSS (adapter wallx):
+    # - 'none': neutral description, actor-chosen budget (<= 400), no supervisor;
+    # - 'naive_atomic_v1': untuned plain-English atomic/single-object baseline, bounded budget (e.g. 400), basic
+    #   fixed-cadence camera completion/stall monitor;
+    # - 'pickplace_v9': historical tuned WALL-OSS gate (whole-task/object instruction, budget up to 2000, supervisor);
+    # StellarVLA-Atom (adapter atom; texts in cortex/context/atom_delegation_gate.py):
+    # - 'atom_levels_v1' (instruction_levels model_choice): actor chooses Sub Task / per-arm Atom Task texts;
+    # - 'atom_l3l2_v1' (instruction_levels l3_l2): actor writes one instruction sent as Atom's Sub Task under L3;
+    # - 'atom_l1_v1' (instruction_levels model_choice; optionally with atom_synergy=true): per-arm motion lists with
+    #   gripper-event transitions and optional Synergy v3 + Confidence Engine controls.
+    gate: str = option('none', choices=('none', 'naive_atomic_v1', 'pickplace_v9',
+                                        'atom_levels_v1', 'atom_l3l2_v1', 'atom_l1_v1'))
+    # Supervised gates (naive_atomic_v1, pickplace_v9, atom_*): a call may use at most call_budget_fraction of the
+    # episode's remaining native budget (the actor keeps the rest as a reserve), and at most call_budget_max_steps steps.
     call_budget_max_steps: int = option(2000, minimum=1, maximum=20000)
     call_budget_fraction: float = option(0.8, minimum=0.05, maximum=1.0)
-    # pickplace_v9 camera supervisor (runtime/policy/progress_monitor.py): every monitor_every_chunks chunks one stateless
+    # Supervised camera monitor (runtime/policy/progress_monitor.py): every monitor_every_chunks chunks one stateless
     # chat/completions request (monitor_model at monitor_base_url, key read from monitor_key_file) answers normal / done /
     # takeover; the call stops on done or after monitor_takeover_consecutive takeover verdicts in a row.
     monitor_every_chunks: int = option(4, minimum=1, maximum=16)
@@ -1780,10 +1783,11 @@ class Config(Section):
             raise ConfigError('wall_oss_atom_dynamic_replan_min_steps_exceeds_replan_steps')
         if self.wall_oss.atom_long_term_max is not None and self.wall_oss.adapter != 'atom':
             raise ConfigError('wall_oss_atom_long_term_max_requires_adapter_atom')
-        if self.wall_oss.adapter != 'atom' and (self.wall_oss.gate in ('atom_levels_v1', 'atom_l3l2_v1', 'atom_l1_v1')
+        from ..cortex.context import delegation_gate as _delegation_gate
+        if self.wall_oss.adapter != 'atom' and (self.wall_oss.gate in _delegation_gate.ATOM_GATES
                                                 or self.wall_oss.atom_memory != 'delegation'):
             raise ConfigError('wall_oss_atom_levels_and_memory_require_adapter_atom')
-        if self.wall_oss.gate in ('pickplace_v9', 'atom_levels_v1', 'atom_l3l2_v1', 'atom_l1_v1') and self.features.wall_oss:
+        if _delegation_gate.supervised(self.wall_oss.gate) and self.features.wall_oss:
             if not (self.wall_oss.monitor_base_url or '').startswith(('http://', 'https://')):
                 raise ConfigError('wall_oss_monitor_requires_http_base_url')
             if not self.wall_oss.monitor_key_file:

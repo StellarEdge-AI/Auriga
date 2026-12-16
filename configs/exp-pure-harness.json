@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "features": {
+    "actor_payload_profile": "lean_v2",
+    "tool_catalog_profile": "layered_v1",
+    "action_trajectory_delivery": "diagnostic",
+    "task_plan_required": false,
+    "lean_projection": true,
+    "lean_projection_k": 1,
+    "lean_projection_block": 10,
+    "lean_compact": true,
+    "wall_oss": false
+  },
+  "model": {
+    "name": "gpt-6.2-sol",
+    "effort": "high",
+    "native_memories": false
+  },
+  "images": {
+    "feedback_policy": "adaptive",
+    "reuse_exact_images": true,
+    "trim_oversized_requests": true,
+    "trim_max_inline_images": 60,
+    "trim_mode": "anchor_preserving"
+  },
+  "storage": {
+    "scene_blob_links": true,
+    "progress_frames": "exposed_only"
+  }
+}

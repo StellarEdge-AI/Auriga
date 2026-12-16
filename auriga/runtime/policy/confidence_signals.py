@@ -307,7 +307,9 @@ def assess_chunk_health(rows, active_arms, *, chunk_ik=None, robot_state_before=
         aperture_slip_detected=aperture_slip,
         empty_close_detected=empty_close,
         delta_q=delta_q,
-        ode_vel_cv=round(float(ode_vel_cv), 5) if isinstance(ode_vel_cv, (int, float)) and math.isfinite(ode_vel_cv) else None,
+        ode_vel_cv=(round(float(ode_vel_cv), 5)
+                    if not isinstance(ode_vel_cv, bool) and isinstance(ode_vel_cv, (int, float))
+                    and math.isfinite(ode_vel_cv) else None),
         p_hazard=p_hazard,
         hazard_flags=hazards,
         healthy=not hazards and p_hazard < _HAZARD_WAKE_THRESHOLD,

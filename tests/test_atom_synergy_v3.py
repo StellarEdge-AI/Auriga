@@ -547,5 +547,276 @@ class P1PassiveLockMemoryAndConfidenceTests(DelegationFixture):
         self.assertIn("confirmed seated/done", r2["stop_detail"])
 
 
+class DecoupledModesPresetsAndOdeVelCvTests(DelegationFixture):
+    """Decoupled WALL-OSS / Atom modes (`naive_atomic_v1`), 4-way P0 preset parity, and zero-cost `ode_vel_cv` plumbing."""
+
+    def test_naive_atomic_v1_gate_contract_budget_and_supervisor(self):
+        import dataclasses
+        import re
+        from auriga.core.config import WallOssConfig
+        from auriga.cortex.context import delegation_gate
+        from test_policy_delegation import CameraRobot, PickPlaceV9Check
+
+        gate_field = next(f for f in dataclasses.fields(WallOssConfig) if f.name == "gate")
+        self.assertEqual(gate_field.metadata["choices"], delegation_gate.GATES)
+        self.assertIn("naive_atomic_v1", delegation_gate.WALLX_GATES)
+        self.assertIn("naive_atomic_v1", delegation_gate.SUPERVISED_GATES)
+        self.assertNotIn("naive_atomic_v1", delegation_gate.ATOM_GATES)
+        self.assertTrue(delegation_gate.supervised("naive_atomic_v1"))
+        self.assertTrue(delegation_gate.fixed_budget("naive_atomic_v1"))
+        self.assertTrue(delegation_gate.requires_instruction("naive_atomic_v1"))
+        self.assertFalse(delegation_gate.level_fields("naive_atomic_v1"))
+        self.assertFalse(delegation_gate.motions_only("naive_atomic_v1"))
+
+        item = {entry["name"]: entry for entry in public_definitions(
+            wall_oss_gate="naive_atomic_v1", wall_oss_call_budget=400, wall_oss_monitor=(64, 1, 0.8),
+        )}["robot_policy_delegate"]
+        schema = item["inputSchema"]
+        self.assertEqual(schema["required"], ["observation_id", "instruction"])
+        self.assertNotIn("max_policy_steps", schema["properties"])
+        for atom_only in ("sub_task", "left_arm_motion", "right_arm_motion", "next_motions",
+                          "delegation_mode", "lock_passive_arm", "supervision_mode", "min_confidence"):
+            self.assertNotIn(atom_only, schema["properties"])
+        self.assertTrue(schema["properties"]["instruction"]["description"].startswith("Required."))
+        text = item["description"]
+        for phrase in ("atomic or single-object", "every 64 policy steps", "1 consecutive check(s)",
+                       "at most 80%", "at most 400 steps", "monitor_done", "monitor_takeover"):
+            self.assertIn(phrase, text)
+        # Zero 9-round pickplace_v9 heuristics or whole-episode escape hatches:
+        for forbidden_heuristic in ("trained on whole manipulation tasks", "never single one out by its position",
+                                    "Never send a fragment", "fails the episode at once",
+                                    "re-issue the same step once", "for the whole rest of the task"):
+            self.assertNotIn(forbidden_heuristic, text)
+
+        gate_cfg = dict(adapter="wallx", gate="naive_atomic_v1", replan_steps=16, call_budget_max_steps=400,
+                        call_budget_fraction=0.8, monitor_every_chunks=4, monitor_takeover_consecutive=1,
+                        server_url="ws://h:1", monitor_base_url="http://monitor.invalid/v1",
+                        monitor_key_file="/nonexistent/key")
+        cfg = Config.from_dict(dict(features=dict(wall_oss=True), wall_oss=gate_cfg))
+        guidance = delegation_gate.developer_instructions(cfg)
+        self.assertIn("Atomic policy delegation (WALL-OSS)", guidance)
+        self.assertIn("every 64 policy steps", guidance)
+        self.assertIn("at most 400 steps", guidance)
+        for forbidden_heuristic in ("trained on whole manipulation tasks", "identical objects by position",
+                                    "never send fragments", "instant-fail task rule", "re-issue the same step once"):
+            self.assertNotIn(forbidden_heuristic, guidance)
+
+        blob = " ".join((text, guidance, json.dumps(delegation_gate.field_help("naive_atomic_v1")),
+                         json.dumps(delegation_gate.examples("naive_atomic_v1"))))
+        for noun in PickPlaceV9Check.NOUNS:
+            self.assertIsNone(re.search(rf"\b{noun}(e?s)?\b", blob, re.I), noun)
+        for forbidden in ("RoboDojo", "stack_bowls", "subtask_released", "max_policy_steps"):
+            self.assertNotIn(forbidden, blob)
+
+        # Config monitor validation applies to naive_atomic_v1 when wall_oss is enabled:
+        with self.assertRaisesRegex(ConfigError, "monitor_requires_http_base_url"):
+            Config.from_dict(dict(features=dict(wall_oss=True),
+                                  wall_oss=dict(server_url="ws://h:1", gate="naive_atomic_v1", monitor_key_file="/k")))
+        with self.assertRaisesRegex(ConfigError, "monitor_requires_key_file"):
+            Config.from_dict(dict(features=dict(wall_oss=True),
+                                  wall_oss=dict(server_url="ws://h:1", gate="naive_atomic_v1",
+                                                monitor_base_url="http://h:2/v1")))
+
+        # Budget & standard fixed-cadence monitor (goal_aware=False, no passive lock, no confidence engine):
+        self.assertEqual([delegation_gate.call_budget(cfg.wall_oss, r) for r in (1000, 200, 5000, 0, None)],
+                         [400, 160, 400, 1, 400])
+        self.assertEqual(delegation_gate.monitor_steps(cfg.wall_oss), 64)
+
+        harness, _ = self.harness(temporary(self), FakePolicy(), robot_class=CameraRobot, wall_oss=dict(
+            gate="naive_atomic_v1", adapter="wallx", replan_steps=16, call_budget_max_steps=400,
+            call_budget_fraction=0.8, monitor_every_chunks=4, monitor_takeover_consecutive=1,
+            monitor_base_url="http://monitor.invalid/v1", monitor_key_file="/nonexistent/key",
+        ))
+        harness.tool_registry = create_registry((), runtime=harness)
+        harness.delegate_monitor = FakeMonitor(["done"])
+        with self.assertRaisesRegex(ValueError, "instruction_required|invalid_tool_arguments"):
+            self.delegate(harness, call="na0")
+        resp = self.delegate(harness, call="na1", instruction="Grasp the red object on the table.",
+                             subtask_note="Single grasp step")
+        receipt = resp.data["receipt"]
+        self.assertEqual(receipt["status"], "finished")
+        self.assertEqual(receipt["stop_reason"], "monitor_done")
+        self.assertEqual(receipt["policy_steps_used"], 64)
+        self.assertEqual(receipt["max_policy_steps"], 400)
+        self.assertEqual(receipt["replan_steps"], 16)
+        self.assertEqual(len(harness.delegate_monitor.calls), 1)
+        self.assertNotIn("goal_aware", harness.delegate_monitor.calls[0][0])
+        for synergy_only in ("passive_arm_lock", "kinematic_health", "atom_mc", "delegation_mode", "handoff_state"):
+            self.assertNotIn(synergy_only, receipt)
+
+    def test_four_way_experimental_presets_p0_parity_and_validation(self):
+        configs_dir = Path(__file__).resolve().parents[1] / "configs"
+        presets = {
+            "pure_harness": configs_dir / "exp-pure-harness.json",
+            "walloss_naive_atomic": configs_dir / "exp-walloss-naive-atomic.json",
+            "walloss_pickplace_v9": configs_dir / "exp-walloss-pickplace-v9.json",
+            "walloss_raw_none": configs_dir / "exp-walloss-raw-none.json",
+            "atom_synergy_v3": configs_dir / "atom-synergy-v3.json",
+        }
+        docs = {}
+        for name, path in presets.items():
+            raw = path.read_text()
+            # Zero secrets or machine-local host paths in tracked presets:
+            for forbidden in ("/home/", "/root/", "/oss/", "sk-", "api_key", "codex_home",
+                              "server_url", "monitor_base_url", "monitor_key_file", "vggt_endpoint"):
+                self.assertNotIn(forbidden, raw, f"{name} contains forbidden token {forbidden!r}")
+            docs[name] = json.loads(raw)
+
+        # Strict 100% P0 foundation parity (features excl. wall_oss, model, images, storage):
+        expected_p0_features = dict(
+            actor_payload_profile="lean_v2",
+            tool_catalog_profile="layered_v1",
+            action_trajectory_delivery="diagnostic",
+            task_plan_required=False,
+            lean_projection=True,
+            lean_projection_k=1,
+            lean_projection_block=10,
+            lean_compact=True,
+        )
+        expected_model = dict(name="gpt-6.2-sol", effort="high", native_memories=False)
+        expected_images = dict(
+            feedback_policy="adaptive",
+            reuse_exact_images=True,
+            trim_oversized_requests=True,
+            trim_max_inline_images=60,
+            trim_mode="anchor_preserving",
+        )
+        expected_storage = dict(scene_blob_links=True, progress_frames="exposed_only")
+
+        for name, doc in docs.items():
+            with self.subTest(preset=name):
+                feat = dict(doc["features"])
+                wall_oss_on = feat.pop("wall_oss")
+                self.assertEqual(wall_oss_on, name != "pure_harness")
+                self.assertEqual(feat, expected_p0_features)
+                self.assertEqual(doc["model"], expected_model)
+                self.assertEqual(doc["images"], expected_images)
+                self.assertEqual(doc["storage"], expected_storage)
+
+        # Condition 1 (pure_harness) loads standalone via Config.load with zero extra overrides:
+        with patch("auriga.core.config.LOCAL_CONFIG_PATH", configs_dir / "absent.local.json"):
+            pure_cfg = Config.load(presets["pure_harness"], environ={})
+        self.assertFalse(pure_cfg.features.wall_oss)
+        self.assertEqual(pure_cfg.model.name, "gpt-6.2-sol")
+        self.assertEqual(pure_cfg.storage.progress_frames, "exposed_only")
+        self.assertTrue(pure_cfg.storage.scene_blob_links)
+
+        # Validate all VLA presets with dummy runtime endpoints & check orthogonal policy settings + schema examples:
+        expected_policy = {
+            "walloss_naive_atomic": ("wallx", "naive_atomic_v1", 16, 400, False, False, False, None),
+            "walloss_pickplace_v9": ("wallx", "pickplace_v9", 16, 2000, False, False, False, None),
+            "walloss_raw_none": ("wallx", "none", 16, 2000, False, False, False, None),
+            "atom_synergy_v3": ("atom", "atom_l1_v1", 24, 144, True, True, True, 0.25),
+        }
+        for name, (adapter, gate, replan, cap, synergy, goal_aware, adaptive, mc_min) in expected_policy.items():
+            with self.subTest(vla_preset=name):
+                doc = deepcopy(docs[name])
+                doc["wall_oss"]["server_url"] = "ws://127.0.0.1:19660"
+                if gate != "none":
+                    doc["wall_oss"]["monitor_base_url"] = "http://127.0.0.1:8000/v1"
+                    doc["wall_oss"]["monitor_key_file"] = "/tmp/dummy.env"
+                cfg = Config.from_dict(doc)
+                self.assertEqual(Config.from_dict(cfg.to_dict()), cfg)
+                wo = cfg.wall_oss
+                self.assertEqual((wo.adapter, wo.gate, wo.replan_steps, wo.call_budget_max_steps,
+                                  wo.atom_synergy, wo.monitor_goal_aware, wo.monitor_adaptive,
+                                  wo.atom_mc_min_probability),
+                                 (adapter, gate, replan, cap, synergy, goal_aware, adaptive, mc_min))
+                if gate != "none":
+                    self.assertEqual(wo.monitor_model, "gpt-6.2-sol")
+                reg = create_registry((), runtime=cfg)
+                spec = reg.spec("robot_policy_delegate", role="actor")
+                self.assertFalse(spec.definition.get("deferLoading", False))
+                for ex in spec.definition["inputSchema"].get("examples") or ():
+                    reg.validate("robot_policy_delegate", ex, role="actor")
+
+    def test_ode_vel_cv_end_to_end_plumbing_and_graceful_degradation(self):
+        from auriga.runtime.policy.policy_workers.xpolicylab_ws_client import AtomSession
+
+        # 1. confidence_signals guards bool / NaN / inf / None cleanly:
+        rows = [_make_row(left_xyz=(0.1 + 0.01 * i, 0.2, 0.3)) for i in range(16)]
+        self.assertEqual(assess_chunk_health(rows, ["left"], ode_vel_cv=0.3125)["ode_vel_cv"], 0.3125)
+        for bad in (None, True, False, float("nan"), float("inf"), "0.3"):
+            self.assertIsNone(assess_chunk_health(rows, ["left"], ode_vel_cv=bad)["ode_vel_cv"])
+
+        # 2. AtomSession.infer forwards finite ode_vel_cv when present (top-level or nested atom_mc) and omits when absent:
+        class StubWsClient:
+            capabilities = frozenset({"explicit_recent_v1", "omit_global_task"})
+            policy_meta = {"memory": {"capacity": 10, "short_term": 15, "stride": 4}}
+
+            def __init__(self, extra_payload):
+                self.extra_payload = extra_payload
+
+            def reset(self):
+                return dict(version=1, atom_index=None, atoms=[], recent=[])
+
+            def request(self, op, payload, *, step=0):
+                obs = payload["observation"]
+                atom_ids = [item["sim_frame"] for item in obs["atom_memory_v1"]["atoms"]]
+                actions = [_make_row() for _ in range(32)]
+                res = dict(actions=actions,
+                           atom_memory_v1=dict(version=1, atom_index=obs["atom_index"],
+                                               atom_frame_ids=atom_ids, recent_frames=15, recent_stride=4),
+                           **self.extra_payload)
+                return dict(payload=res)
+
+        imgs = {cam: np.zeros((4, 4, 3), dtype=np.uint8) for cam in ("cam_head", "cam_left_wrist", "cam_right_wrist")}
+        st = dict(left_ee_pose=np.array([0.1, 0.2, 0.3, 1, 0, 0, 0.]), right_ee_pose=np.array([0.4, -0.2, 0.3, 1, 0, 0, 0.]),
+                  left_ee_joint_state=np.array([1.0]), right_ee_joint_state=np.array([1.0]))
+
+        for extra, expected_cv in (
+            (dict(q_l2=0.82, ode_vel_cv=0.275), 0.275),
+            (dict(q_l2=0.82, atom_mc=dict(ode_vel_cv=0.41)), 0.41),
+            (dict(q_l2=0.82), None),
+            (dict(q_l2=0.82, ode_vel_cv=float("nan")), None),
+            (dict(q_l2=0.82, ode_vel_cv=True), None),
+        ):
+            session = AtomSession(StubWsClient(extra), replan_steps=24, instruction_levels="model_choice")
+            session.reset(task_id="t", context_key="c")
+            session.add_frames([imgs["cam_head"]], [0], step_ticks=1)
+            out = session.infer(imgs, st, "Sub.", "Global.",
+                                dict(global_task="Global.", sub_task="Sub.", atom=dict(left="Move.", right=None)),
+                                mc_remaining_steps=100, mc_prompt="as_sent")
+            if expected_cv is None:
+                self.assertNotIn("ode_vel_cv", out)
+            else:
+                self.assertAlmostEqual(out["ode_vel_cv"], expected_cv, places=6)
+
+        # 3. Delegation loop reads top-level & nested ode_vel_cv into kinematic_health + atom_mc and omits when absent:
+        class CvPolicy(GripperPolicy):
+            def __init__(self, script, extra_per_call):
+                super().__init__(script)
+                self._extras = iter(extra_per_call)
+
+            def infer(self, capture_paths, instruction, task_instruction=None, task_levels=None,
+                      *, mc_remaining_steps=None, mc_prompt=None):
+                res = super().infer(capture_paths, instruction, task_instruction, task_levels)
+                res.update(next(self._extras))
+                return res
+
+        for extra, expect_cv in ((dict(q_l2=0.85, ode_vel_cv=0.275), 0.275),
+                                 (dict(q_l2=0.85, atom_mc=dict(ode_vel_cv=0.39)), 0.39),
+                                 (dict(q_l2=0.85), None)):
+            policy = CvPolicy([(closing(5), [1.0] * 32)], [extra])
+            harness, _ = self.harness(temporary(self), policy, wall_oss=dict(
+                GRIP, atom_synergy=True, atom_l1_min_motions=1, atom_l1_hold_steps=0,
+                atom_l1_post_close_steps=0, atom_l1_physical_close_check=False,
+                atom_kinematic_stall_guard=True, monitor_adaptive=True, monitor_min_takeover_steps=48,
+                atom_mc_min_probability=0.25, atom_mc_prompt="as_sent", atom_mc_gate_inferences=1,
+                atom_mc_calibration_temperature=5.3, atom_mc_remaining_steps_mode="call_budget_capped",
+            ))
+            harness.tool_registry = create_registry((), runtime=harness)
+            harness.delegate_monitor = FakeMonitor([])
+            rec = self.delegate(harness, call="cv1", sub_task=SUB, left_arm_motion=GRASP,
+                                **ends("close"), delegation_mode="coarse_handoff").data["receipt"]
+            if expect_cv is None:
+                self.assertNotIn("max_ode_vel_cv", rec["kinematic_health"])
+                self.assertNotIn("ode_vel_cv", rec["atom_mc"]["inferences"][0])
+            else:
+                self.assertAlmostEqual(rec["kinematic_health"]["max_ode_vel_cv"], expect_cv, places=5)
+                self.assertAlmostEqual(rec["kinematic_health"]["last_ode_vel_cv"], expect_cv, places=5)
+                self.assertAlmostEqual(rec["atom_mc"]["inferences"][0]["ode_vel_cv"], expect_cv, places=5)
+
+
 if __name__ == "__main__":
     unittest.main()

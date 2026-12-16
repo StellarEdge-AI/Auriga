@@ -23,6 +23,7 @@ correlation (thread, turn, tool call), the arguments, the outcome, steps and the
 actor token-usage snapshot at both ends. See docs/design/policy-delegation.md.
 """
 import json
+import math
 import time
 
 from ...core.contracts import canonical, digest
@@ -126,6 +127,8 @@ def _request(args, settings, native_remaining=None):
     if requires_instruction(settings.gate) and not (isinstance(args.get("instruction"), str) and args["instruction"].strip()):
         if settings.gate == atom_delegation_gate.GATE_L3L2:
             raise ValueError("instruction_required: write the step in progress as one sentence")
+        if settings.gate == "naive_atomic_v1":
+            raise ValueError("instruction_required: write one plain-English atomic or single-object manipulation command")
         raise ValueError("instruction_required: write the policy instruction (native task wording or one object's complete action)")
     request = dict(observation_id=args["observation_id"], instruction=args.get("instruction"),
                    subtask_note=args.get("subtask_note"), max_policy_steps=budget)
@@ -527,6 +530,18 @@ def _initial_grippers(harness):
     return values
 
 
+def _extract_ode_vel_cv(prediction):
+    """Extract optional finite zero-cost ODE velocity curvature telemetry from a policy prediction, or None."""
+    if not isinstance(prediction, dict):
+        return None
+    raw = prediction.get("ode_vel_cv")
+    if raw is None and isinstance(prediction.get("atom_mc"), dict):
+        raw = prediction["atom_mc"].get("ode_vel_cv")
+    if type(raw) in (int, float) and math.isfinite(raw):
+        return float(raw)
+    return None
+
+
 def _mc_gated(settings, index):
     """Whether inference ``index`` of a call may be rejected by atom_mc_min_probability
     (wall_oss.atom_mc_gate_inferences: None = every inference, N = the first N only)."""
@@ -568,6 +583,9 @@ def _mc_record(index, prediction, current, settings, tracker, motion_index, atom
         record["calibrated_confidence"] = round(float(score), 6)
         if remaining_steps is not None:
             record["remaining_steps"] = remaining_steps
+        ode_cv = _extract_ode_vel_cv(prediction)
+        if ode_cv is not None:
+            record["ode_vel_cv"] = round(ode_cv, 5)
     return record
 
 
@@ -698,6 +716,7 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
     aperture_slip_any = False
     empty_close_any = False
     max_p_hazard = 0.0
+    ode_vel_cv_values = []
     kinematic_warnings = []
     monitor_skipped_chunks = 0
     last_rejection_diag = None
@@ -817,10 +836,12 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
                 if eff_threshold is not None and eff_threshold != threshold:
                     rec["below_threshold"] = (p_cal if p_cal is not None else q) < eff_threshold and _mc_gated(settings, index)
                 mc_log.append(rec)
+            ode_cv = _extract_ode_vel_cv(prediction)
             if eff_threshold is not None and p_cal < eff_threshold and _mc_gated(settings, index):
                 inferences.append(dict(index=index, sim_frame=prediction.get("sim_frame"),
                                        chunk_length=prediction.get("chunk_length"), q_l2=q,
                                        **({"calibrated_confidence": round(p_cal, 6)} if calibrated_mode else {}),
+                                       **({"ode_vel_cv": round(ode_cv, 5)} if ode_cv is not None else {}),
                                        executed_rows=0))
                 final_observation = harness.latest["observation_id"]
                 if calibrated_mode:
@@ -927,6 +948,7 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
                    if key in prediction}, **({"gripper_event": event} if event is not None else {}),
                 **({"post_close": True} if post_close is not None else {}),
                 **({"q_l2": q} if threshold is not None else {}),
+                **({"ode_vel_cv": round(ode_cv, 5)} if ode_cv is not None else {}),
                 **({"passive_arm_lock": chunk_lock_stats} if chunk_lock_stats is not None else {})))
             executed = receipt.get("executed_native_steps")
             if type(executed) is int and executed >= 0:
@@ -985,8 +1007,10 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
                     q_raw=last_raw_q,
                     q_start_raw=first_raw_q,
                     prev_end_vel=prev_end_vel,
-                    ode_vel_cv=prediction.get("ode_vel_cv"),
+                    ode_vel_cv=ode_cv,
                 )
+                if chunk_health.get("ode_vel_cv") is not None:
+                    ode_vel_cv_values.append(float(chunk_health["ode_vel_cv"]))
                 prev_end_vel = chunk_health.get("end_velocities") or prev_end_vel
                 last_chunk_vel_flip = bool(chunk_health.get("inter_chunk_vel_reversal"))
                 flags = chunk_health.get("hazard_flags") or []
@@ -1228,7 +1252,7 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
     if delegation_mode is not None:
         receipt["delegation_mode"] = delegation_mode
     if kinematic_enabled:
-        receipt["kinematic_health"] = dict(
+        kh = dict(
             stalled_chunks=stalled_chunks,
             vel_flip_chunks=vel_flip_chunks,
             low_straightness_chunks=low_straight_chunks,
@@ -1239,6 +1263,10 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
             warnings=kinematic_warnings,
             monitor_skipped_chunks=monitor_skipped_chunks,
         )
+        if ode_vel_cv_values:
+            kh["max_ode_vel_cv"] = round(max(ode_vel_cv_values), 5)
+            kh["last_ode_vel_cv"] = round(ode_vel_cv_values[-1], 5)
+        receipt["kinematic_health"] = kh
     if getattr(settings, "atom_synergy", False):
         handoff_state = extract_handoff_state(_latest_robot_state(harness))
         if handoff_state is not None:

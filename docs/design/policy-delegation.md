@@ -85,7 +85,8 @@ Wire format:
 Implemented in [`cortex/context/delegation_gate.py`](../../auriga/cortex/context/delegation_gate.py) and selected by `wall_oss.gate`. The gate is guidance, never a Harness rule: the actor decides from the tool description and the startup guidance, and nothing routes behind its back. Whenever `features.wall_oss` is on, the tool is loaded initially rather than deferred behind tool search, so its description is always in the actor's context.
 
 - `none` (default): the tool description is the neutral mechanism text and there is no startup guidance. `instruction` is optional (the native task instruction is sent when it is omitted), and the actor chooses `max_policy_steps` (default `wall_oss.default_policy_steps`, at most `wall_oss.max_policy_steps`). No supervisor runs.
-- `pickplace_v9`: object-level delegation with a budget fixed by the run and a camera supervisor, described below.
+- `naive_atomic_v1`: fair untuned open-source atomic baseline (`adapter="wallx"`, `replan_steps=16`, fresh keyframe memory per call). `instruction` (required) is a single plain-English atomic or single-object manipulation command with zero task-specific heuristics or whole-episode native-task escape hatches; the call budget is bounded (`call_budget_max_steps=400`, `call_budget_fraction=0.8`) and a basic fixed-cadence camera monitor (`monitor_every_chunks=4` = 64 steps, `monitor_takeover_consecutive=1`, `goal_aware=False`) stops the call on `monitor_done` or `monitor_takeover`.
+- `pickplace_v9`: object-level delegation with a budget fixed by the run (`call_budget_max_steps=2000`) and a camera supervisor, described below.
 
 ### `pickplace_v9`
 

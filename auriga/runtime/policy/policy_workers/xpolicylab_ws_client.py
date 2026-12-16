@@ -845,6 +845,11 @@ class AtomSession:
             if mc_prompt == "as_sent":
                 # What the scored forward read: whether the Global Task line was in the prompt (l2_only: never).
                 mc_score["l3_sent"] = not omit
+            ode_cv = result.get("ode_vel_cv")
+            if ode_cv is None and isinstance(result.get("atom_mc"), dict):
+                ode_cv = result["atom_mc"].get("ode_vel_cv")
+            if type(ode_cv) in (int, float) and math.isfinite(ode_cv):
+                mc_score["ode_vel_cv"] = float(ode_cv)
         self.short_term, self.stride = count, stride
         self.inferences += 1
         # Keep what a later request (clock > now) can still show: the latest atom starts and the recent window.

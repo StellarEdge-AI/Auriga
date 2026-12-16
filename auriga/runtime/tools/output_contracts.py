@@ -117,7 +117,7 @@ DELEGATION_RECEIPT = _object('Whole-subtask policy delegation receipt. It report
     delegation_mode=_value(S, 'Optional active synergy delegation_mode: whole_step or coarse_handoff.'),
     passive_arm_lock=_value(O, 'Optional passive-arm kinematic lock summary: locked_arms, clamped_rows, max_suppressed_pos_delta_m (m), max_suppressed_gripper_delta (normalized 0..1), suppressed_large_motion (bool, >= 0.08 m).'),
     atom_mc=_value(O, 'Optional MCJudge confidence telemetry: min_probability, prompt, inferences, q_l2_first/min/last, and when calibrated: calibrated_first/min/last, calibration, remaining_steps_mode, risk_factors, suggested_preconditioning.'),
-    kinematic_health=_value(O, 'Optional online kinematic health telemetry across executed chunks: stalled_chunks, vel_flip_chunks, low_straightness_chunks, ik_stress_chunks, aperture_slip_detected, empty_close_detected, max_p_hazard, warnings, monitor_skipped_chunks.'),
+    kinematic_health=_value(O, 'Optional online kinematic health telemetry across executed chunks: stalled_chunks, vel_flip_chunks, low_straightness_chunks, ik_stress_chunks, aperture_slip_detected, empty_close_detected, max_p_hazard, warnings, monitor_skipped_chunks, and optional max_ode_vel_cv / last_ode_vel_cv when reported by the policy server.'),
     handoff_state=_value(O, 'Optional post-delegation robot state snapshot for System 2 handoff: per-arm (left/right) tcp_pose_m (m), measured_aperture_m (m), and opening_normalized (0..1).'),
     action_budget=ACTION_BUDGET), required=['delegation_id', 'status', 'stop_reason'])
 

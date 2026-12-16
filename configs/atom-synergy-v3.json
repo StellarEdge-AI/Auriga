@@ -12,6 +12,8 @@
     "wall_oss": true
   },
   "model": {
+    "name": "gpt-6.2-sol",
+    "effort": "high",
     "native_memories": false
   },
   "images": {
@@ -20,6 +22,10 @@
     "trim_oversized_requests": true,
     "trim_max_inline_images": 60,
     "trim_mode": "anchor_preserving"
+  },
+  "storage": {
+    "scene_blob_links": true,
+    "progress_frames": "exposed_only"
   },
   "wall_oss": {
     "adapter": "atom",
@@ -53,6 +59,8 @@
     "monitor_adaptive": true,
     "monitor_max_skip_chunks": 4,
     "monitor_goal_aware": true,
+    "monitor_model": "gpt-6.2-sol",
+    "monitor_timeout_s": 120.0,
     "monitor_reasoning_effort": "low",
     "monitor_max_tokens": 200,
     "atom_mc_min_probability": 0.25,
