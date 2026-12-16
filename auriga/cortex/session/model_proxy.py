@@ -1847,13 +1847,7 @@ class ModelRequestProxy:
             response = info.get("result", {})
             attempt_evidence = state.pop("attempt_evidence", dict(usage=None, usage_known=False))
             usage = attempt_evidence.get("usage")
-            instr_uncached = None
-            if isinstance(usage, dict):
-                attribution = usage.get("attribution")
-                if isinstance(attribution, dict):
-                    req_fields = attribution.get("request_fields")
-                    if isinstance(req_fields, dict) and isinstance(req_fields.get("instructions"), dict):
-                        instr_uncached = req_fields["instructions"].get("uncached_tokens")
+            instr_uncached = self._instructions_uncached_tokens(usage)
             extra_telemetry = (dict(instructions_uncached_tokens=instr_uncached)
                                if isinstance(instr_uncached, int) else {})
             self._record("model_request_finished", **identity, http_status=response.get("status"),
@@ -1863,6 +1857,27 @@ class ModelRequestProxy:
                          timed_out=False, phase=phase,
                          **response.get("transport_metadata", {}),
                          **attempt_evidence, **extra_telemetry)
+
+    @staticmethod
+    def _instructions_uncached_tokens(usage):
+        """Extract uncached instruction tokens from provider usage attribution (explicit uncached_tokens or input - cached)."""
+        if not isinstance(usage, dict):
+            return None
+        attribution = usage.get("attribution")
+        if not isinstance(attribution, dict):
+            return None
+        req_fields = attribution.get("request_fields")
+        instr = req_fields.get("instructions") if isinstance(req_fields, dict) else None
+        if not isinstance(instr, dict):
+            return None
+        if isinstance(instr.get("uncached_tokens"), int) and not isinstance(instr.get("uncached_tokens"), bool):
+            return instr["uncached_tokens"]
+        inp = instr.get("input_tokens")
+        if isinstance(inp, int) and not isinstance(inp, bool):
+            cached = instr.get("cached_tokens")
+            cached_int = cached if isinstance(cached, int) and not isinstance(cached, bool) else 0
+            return max(0, inp - cached_int)
+        return None
 
     # Compatibility delegates (Responses request shape); the relay itself uses ``self.wire``.
     @staticmethod

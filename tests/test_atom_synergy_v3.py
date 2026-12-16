@@ -246,6 +246,23 @@ class P0CacheSchemaAndTaskPlanTests(unittest.TestCase):
         self.assertNotIn("task_plan_required", Config().to_dict()["features"])
         text = actor_instructions("obs", None, task_plan_required=False)
         self.assertIn(OPTIONAL_PLANNING_INSTRUCTIONS, text)
+        # Workbench manifest & prompt_record provenance must reflect config.features.task_plan_required (never hardcoded True):
+        wb_src = (Path(__file__).resolve().parents[1] / "auriga" / "apps" / "gateway" / "workbench.py").read_text()
+        self.assertNotIn('"required_before_robot_actions": True', wb_src)
+        self.assertNotIn("required_before_robot_actions=True", wb_src)
+        self.assertIn("bool(self.config.features.task_plan_required)", wb_src)
+
+    def test_instructions_uncached_tokens_extraction_supports_muze_and_explicit_formats(self):
+        # Live muze attribution format: {'input_tokens': 9428, 'cached_tokens': 0} (no uncached_tokens key)
+        u_muze = dict(attribution=dict(request_fields=dict(instructions=dict(input_tokens=9428, cached_tokens=0))))
+        self.assertEqual(ModelRequestProxy._instructions_uncached_tokens(u_muze), 9428)
+        u_partial = dict(attribution=dict(request_fields=dict(instructions=dict(input_tokens=9428, cached_tokens=4000))))
+        self.assertEqual(ModelRequestProxy._instructions_uncached_tokens(u_partial), 5428)
+        # Explicit uncached_tokens key still honored directly:
+        u_explicit = dict(attribution=dict(request_fields=dict(instructions=dict(uncached_tokens=1234))))
+        self.assertEqual(ModelRequestProxy._instructions_uncached_tokens(u_explicit), 1234)
+        self.assertIsNone(ModelRequestProxy._instructions_uncached_tokens(None))
+        self.assertIsNone(ModelRequestProxy._instructions_uncached_tokens(dict(input_tokens=100)))
 
 
 class P1PassiveLockMemoryAndConfidenceTests(DelegationFixture):
@@ -490,6 +507,9 @@ class P1PassiveLockMemoryAndConfidenceTests(DelegationFixture):
         rprops = DELEGATION_RECEIPT["properties"]
         self.assertIn("delegation_mode", rprops)
         self.assertIn("handoff_state", rprops)
+        self.assertIn("tcp_pose_m", rprops["handoff_state"]["description"])
+        self.assertIn("measured_aperture_m", rprops["handoff_state"]["description"])
+        self.assertIn("opening_normalized", rprops["handoff_state"]["description"])
         self.assertIn("vel_flip_chunks", rprops["kinematic_health"]["description"])
         self.assertIn("max_p_hazard", rprops["kinematic_health"]["description"])
         self.assertNotIn("oscillatory_chunks", rprops["kinematic_health"]["description"])
