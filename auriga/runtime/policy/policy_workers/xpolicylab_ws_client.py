@@ -736,16 +736,49 @@ class AtomSession:
         place = lambda c: c - offset  # noqa: E731
         return (place(now), [(place(c), c) for c in recent], [(ids[c], c) for c in shown], (place(current), current))
 
-    def infer(self, images, state, instruction, task_instruction=None, task_levels=None):
+    def infer(self, images, state, instruction, task_instruction=None, task_levels=None, *, mc_remaining_steps=None,
+              mc_prompt=None):
         import numpy as np
 
         if self.task_id is None or self.clock < 0:
             raise RuntimeError("atom_infer_requires_recorded_frames")
-        global_task, sub_tasks, atom = self._levels(instruction, task_instruction, task_levels)
+        if mc_prompt not in (None, "l2_only", "as_sent"):
+            raise ValueError("invalid_atom_mc_prompt")
+        if mc_prompt is not None and mc_remaining_steps is None:
+            raise ValueError("atom_mc_prompt_requires_mc_remaining_steps")
         per_call_omit = task_levels.get("omit_global_task") if isinstance(task_levels, dict) else None
         if per_call_omit is not None and type(per_call_omit) is not bool:
             raise ValueError("invalid_omit_global_task")
         omit = self.omit_global_task if per_call_omit is None else per_call_omit
+        if mc_remaining_steps is None:
+            global_task, sub_tasks, atom = self._levels(instruction, task_instruction, task_levels)
+        elif mc_prompt == "as_sent":
+            # wall_oss.atom_mc_prompt = as_sent: score the request exactly as it is sent without scoring (levels and
+            # per-call omit flag untouched, current L1 included). The server's judge takes the current L2 from the
+            # one-element sub_tasks, so a request without one is refused here.
+            if type(mc_remaining_steps) is not int or mc_remaining_steps <= 0:
+                raise ValueError("invalid_mc_native_budget")
+            global_task, sub_tasks, atom = self._levels(instruction, task_instruction, task_levels)
+            if (not isinstance(sub_tasks, (list, tuple)) or len(sub_tasks) != 1 or not isinstance(sub_tasks[0], str)
+                    or not sub_tasks[0].strip()):
+                raise ValueError("atom_l2_mc_requires_current_subtask")
+        else:
+            if type(mc_remaining_steps) is not int or mc_remaining_steps <= 0:
+                raise ValueError("invalid_mc_native_budget")
+            # The judge reads the same KV as the candidate. Give that forward
+            # exactly the current Sub Task, including in the required wire text.
+            subtask = None
+            if self.instruction_levels == "model_choice" and isinstance(task_levels, dict):
+                if task_levels.get("atom") is not None:
+                    raise ValueError("atom_l2_mc_requires_l2_only_prompt")
+                subtask = task_levels.get("sub_task")
+            elif self.instruction_levels == "l3_l2":
+                _, subtasks = atom_task_levels(instruction, task_instruction, self.instruction_levels)
+                if subtasks:
+                    subtask = subtasks[0]
+            if not isinstance(subtask, str) or not subtask.strip():
+                raise ValueError("atom_l2_mc_requires_current_subtask")
+            global_task, sub_tasks, atom, omit = subtask.strip(), [subtask.strip()], None, True
         if omit and self._has_hello and not self.allow_legacy_server and "omit_global_task" not in self.server_capabilities:
             raise ValueError("policy_server_missing_capability:omit_global_task")
         if omit and not sub_tasks and atom is None:
@@ -786,6 +819,10 @@ class AtomSession:
             observation["atom_task"] = dict(atom)
         if omit:
             observation["omit_global_task"] = True
+        if mc_remaining_steps is not None:
+            observation["atom_l2_mc_v1"] = {"remaining_steps": mc_remaining_steps}
+            if mc_prompt == "as_sent":
+                observation["atom_l2_mc_v1"]["prompt"] = "as_sent"
         started = time.perf_counter()
         result = self.client.request("infer", {"observation": observation}, step=self.inferences)["payload"]
         elapsed = time.perf_counter() - started
@@ -799,6 +836,15 @@ class AtomSession:
         if type(count) is not int or type(stride) is not int or not 0 <= count <= 64 or not 1 <= stride <= 16:
             raise ValueError("invalid_atom_recent_window")
         rows = validate_actions(result.get("actions"), minimum=self.replan_steps)
+        mc_score = {}
+        if mc_remaining_steps is not None:
+            q = result.get("q_l2")
+            if type(q) not in (int, float) or not 0 <= q <= 1:
+                raise ValueError("missing_or_invalid_atom_q_l2")
+            mc_score["q_l2"] = float(q)
+            if mc_prompt == "as_sent":
+                # What the scored forward read: whether the Global Task line was in the prompt (l2_only: never).
+                mc_score["l3_sent"] = not omit
         self.short_term, self.stride = count, stride
         self.inferences += 1
         # Keep what a later request (clock > now) can still show: the latest atom starts and the recent window.
@@ -808,7 +854,7 @@ class AtomSession:
         self.frames = {c: image for c, image in self.frames.items() if c in keep or c > oldest}
         levels = dict(l3=global_task, l2=list(sub_tasks), l1=atom)
         if omit:
-            # What the model read: no L3 (the native text travelled only as the request's instruction).
+            # The server omits the Global Task line from the model's prompt.
             levels.update(l3=None, global_task_omitted=True, instruction_sent=global_task)
         # Explicit mode: frame ids (sim_frame, recent_frame_ids, long_term_frames) are in units of step_ticks
         # simulator ticks; multiply by it to get the simulator step. Reported since commit 0aad5c5 so that recorded
@@ -819,7 +865,7 @@ class AtomSession:
         return dict(actions=rows, chunk_length=len(rows), sim_frame=now, inference_seconds=elapsed,
                     memory_frame_ids=list(ids), recent_frame_ids=[i for i, _ in recent], atom_index=self.atom_index,
                     long_term_frames=[c for _, c in long_term], episode_continued=self.continued,
-                    recent_mode=self.effective_recent_mode, task_levels=levels, **ticks, **cap)
+                    recent_mode=self.effective_recent_mode, task_levels=levels, **ticks, **cap, **mc_score)
 
     def effective_long_term_max(self):
         """The long-term frame cap in force: min(wall_oss.atom_long_term_max, server capacity) in explicit mode; None
@@ -873,9 +919,10 @@ def serve(session, client, lines, emit):
                     images, state = cap_images, cap_state
             if images is None:
                 raise ValueError("wallx_infer_requires_a_capture")
+            mc = {key: request[key] for key in ("mc_remaining_steps", "mc_prompt") if key in request}
             emit(dict(status="inference_completed", **session.infer(images, state, request["instruction"],
                                                                      request.get("task_instruction"),
-                                                                     request.get("task_levels"))))
+                                                                     request.get("task_levels"), **mc)))
         elif operation == "tail_frames":
             # Call end (Atom, explicit mode): merge the head frames of the final chunk, whose capture is otherwise
             # discarded, so the next call finds now - 4, now - 8, ... and the true hand-back frame. Best effort: a

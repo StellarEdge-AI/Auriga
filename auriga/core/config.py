@@ -828,6 +828,15 @@ class WallOssConfig(Section):
     atom_long_term_max: int | None = option(None, minimum=0, maximum=10)
     # adapter 'atom': explicitly opt in to legacy servers missing v2 hello_ack capabilities.
     atom_allow_legacy_server: bool = False
+    # Optional minimum probability of Atom completing the delegated L2 subtask autonomously.
+    # None disables judging; 0 requests scores without rejecting any scored candidate.
+    atom_mc_min_probability: float | None = option(minimum=0, maximum=1)
+    # Prompt of a scored request. 'l2_only': the request is rewritten to the current L2 alone (instruction = sub_tasks[0],
+    # no L1, Global Task omitted), the protocol the judge was trained with. 'as_sent': the request keeps exactly the
+    # levels and omit flag it carries without scoring (L3 sent or not, current L1 included) and only adds
+    # atom_l2_mc_v1 = {remaining_steps, prompt: 'as_sent'}; it needs a current L2 (one-element sub_tasks).
+    # Requires atom_mc_min_probability.
+    atom_mc_prompt: str = option('l2_only', choices=('l2_only', 'as_sent'))
 
 
 @dataclass(frozen=True)
@@ -1527,7 +1536,8 @@ OMITTED_DEFAULT_SECTIONS = {'robocasa': (RoboCasaConfig, None), 'robocoliseum': 
 # snapshots always carry the field, or None. Every snapshot omits model.route_failover while it equals its default, so
 # snapshots keep the keys of a checkout without it (RoboDojo and RoboCasa: a74e905). default_document() restores the
 # defaults.
-OMITTED_DEFAULT_FIELDS = {('model', 'route_failover'): None}
+OMITTED_DEFAULT_FIELDS = {('model', 'route_failover'): None, ('wall_oss', 'atom_mc_min_probability'): None,
+                          ('wall_oss', 'atom_mc_prompt'): None}
 # What a RoboColiseum policy-config.json keeps at its defaults too (Config.to_dict(keep=...); written by
 # apps/robocoliseum/runner.py and apps/robocoliseum_hosted/episode.py): the gateway's Config.load layers
 # configs/auriga.json and configs/auriga.local.json under that file, so writing these out keeps a host file's storage
@@ -1633,6 +1643,12 @@ class Config(Section):
             raise ConfigError('wall_oss_gate_atom_l3l2_v1_requires_instruction_levels_l3_l2')
         if self.wall_oss.atom_level_updates == 'supervisor' and self.wall_oss.gate != 'atom_levels_v1':
             raise ConfigError('wall_oss_atom_level_updates_requires_gate_atom_levels_v1')
+        if self.wall_oss.atom_mc_min_probability is not None and (
+                self.wall_oss.adapter != 'atom' or not 0 <= self.wall_oss.atom_mc_min_probability <= 1):
+            raise ConfigError("atom_mc_min_probability requires the atom adapter and a probability in [0,1]")
+        if self.wall_oss.atom_mc_prompt == 'as_sent' and (self.wall_oss.atom_mc_min_probability is None
+                                                          or self.wall_oss.adapter != 'atom'):
+            raise ConfigError("atom_mc_prompt_as_sent_requires_atom_mc_min_probability_and_adapter_atom")
         if self.wall_oss.atom_level_updates == 'gripper' and (self.wall_oss.adapter != 'atom'
                                                              or self.wall_oss.gate != 'atom_l1_v1'):
             raise ConfigError('wall_oss_atom_level_updates_gripper_requires_adapter_atom_and_gate_atom_l1_v1')

@@ -43,7 +43,7 @@ from .policy_capture import capture_path, capture_summary, discard_policy_captur
 MONITOR_STOP_REASONS = ("monitor_done", "monitor_takeover")
 # wall_oss.atom_level_updates = gripper: the last motion of the call's motion list ended with a gripper event.
 MOTIONS_DONE = "motions_done"
-FINISHED_STOP_REASONS = ("max_policy_steps", "episode_ended", "native_budget_exhausted", MOTIONS_DONE,
+FINISHED_STOP_REASONS = ("max_policy_steps", "episode_ended", "native_budget_exhausted", "atom_low_confidence", MOTIONS_DONE,
                          *MONITOR_STOP_REASONS)
 CAMERA_IDS = ("cam_head", "cam_left_wrist", "cam_right_wrist")
 
@@ -441,6 +441,35 @@ def _initial_grippers(harness):
     return values
 
 
+def _mc_record(index, prediction, current, settings, tracker, motion_index, atom_updates):
+    """Receipt record of one scored Atom inference (wall_oss.atom_mc_min_probability set): its q_l2, whether the scored
+    prompt carried the Global Task (L3), whether it carried an Atom Task (L1) and the 1-based position of that L1 in the
+    call: the motion-list item (atom_level_updates = gripper), 1 + supervisor replacements so far (supervisor), 1 for a
+    fixed L1, None when no L1 was sent. ``below_threshold``: the candidate was not executed (atom_low_confidence)."""
+    levels = prediction.get("task_levels") if isinstance(prediction.get("task_levels"), dict) else None
+    if "l3_sent" in prediction:  # atom_mc_prompt = as_sent: reported by the policy client
+        l3_sent = bool(prediction["l3_sent"])
+    elif getattr(settings, "atom_mc_prompt", "l2_only") == "l2_only":
+        l3_sent = False  # the l2_only rewrite always omits the Global Task
+    else:
+        l3_sent = None if levels is None else levels.get("l3") is not None and not levels.get("global_task_omitted")
+    if levels is not None and "l1" in levels:
+        l1_sent = levels["l1"] is not None
+    else:
+        l1_sent = current is not None and current.get("atom") is not None
+    if not l1_sent:
+        l1_motion = None
+    elif tracker is not None:
+        l1_motion = motion_index + 1
+    elif atom_updates is not None:
+        l1_motion = 1 + len(atom_updates)
+    else:
+        l1_motion = 1
+    q = prediction["q_l2"]
+    return dict(index=index, q_l2=q, below_threshold=q < settings.atom_mc_min_probability, l3_sent=l3_sent,
+                l1_sent=l1_sent, l1_motion=l1_motion, sim_frame=prediction.get("sim_frame"))
+
+
 def _closed_loop(harness, policy, settings, public, task_id, correlation, task_instruction=None, atom=False, wired=None,
                  motions=None, ends=None, holds=None):
     delegation_id = public["delegation_id"]
@@ -524,6 +553,9 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
     head_history = [(0, start_head)] if start_head else []
     chunks_since_check = 0
     loop_ended = False
+    # wall_oss.atom_mc_min_probability set (atom adapter): one record per inference of this call, in inference order,
+    # listed in the receipt as atom_mc (unset: no record, no receipt field).
+    mc_log = [] if atom and getattr(settings, "atom_mc_min_probability", None) is not None else None
     try:
         try:
             if memory == "delegation":
@@ -588,12 +620,24 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
                 break
             try:
                 paths = [capture_path(item) for item in pending]
+                threshold = settings.atom_mc_min_probability if atom else None
+                mc = {}
+                if threshold is not None:
+                    if type(native_remaining) is not int or native_remaining <= 0:
+                        raise ValueError("atom_mc_requires_known_remaining_native_steps")
+                    mc["mc_remaining_steps"] = native_remaining
+                    if getattr(settings, "atom_mc_prompt", "l2_only") == "as_sent":
+                        mc["mc_prompt"] = "as_sent"
                 if current is not None:
-                    prediction = policy.infer(paths, public["instruction"], task_instruction, task_levels=current)
+                    prediction = policy.infer(paths, public["instruction"], task_instruction, task_levels=current, **mc)
                 elif atom:
-                    prediction = policy.infer(paths, public["instruction"], task_instruction)
+                    prediction = policy.infer(paths, public["instruction"], task_instruction, **mc)
                 else:
                     prediction = policy.infer(paths, public["instruction"])
+                if threshold is not None:
+                    q = prediction.get("q_l2")
+                    if type(q) not in (int, float) or not 0 <= q <= 1:
+                        raise ValueError("missing_or_invalid_atom_q_l2")
             except Exception as error:
                 stop = _stop_from_bridge(error)
                 break
@@ -602,6 +646,17 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
                     discard_policy_capture(item)
                 pending = []
             index = len(inferences)
+            prediction_ref = harness.store.put_artifact(canonical(dict(delegation_id=delegation_id,
+                inference_index=index, policy=policy_identity(settings), instruction=public["instruction"],
+                prediction=prediction)).encode(), "policy_prediction", "application/json", "observer")
+            if mc_log is not None:
+                mc_log.append(_mc_record(index, prediction, current, settings, tracker, motion_index, atom_updates))
+            if threshold is not None and q < threshold:
+                inferences.append(dict(index=index, sim_frame=prediction.get("sim_frame"),
+                                       chunk_length=prediction.get("chunk_length"), q_l2=q, executed_rows=0))
+                final_observation = harness.latest["observation_id"]
+                stop = ("atom_low_confidence", f"Atom L2 probability {q} below {threshold}")
+                break
             limit = min(replan, remaining)
             if post_close is not None:
                 # Exactly the requested steps: the last chunk is cut to what is left (e.g. 24 = 16 + 8).
@@ -630,10 +685,8 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
                 **{key: prediction[key] for key in ("atom_index", "recent_frame_ids", "long_term_frames", "step_ticks",
                                                     "long_term_max")
                    if key in prediction}, **({"gripper_event": event} if event is not None else {}),
-                **({"post_close": True} if post_close is not None else {})))
-            prediction_ref = harness.store.put_artifact(canonical(dict(delegation_id=delegation_id,
-                inference_index=index, policy=policy_identity(settings), instruction=public["instruction"],
-                prediction=prediction)).encode(), "policy_prediction", "application/json", "observer")
+                **({"post_close": True} if post_close is not None else {}),
+                **({"q_l2": q} if threshold is not None else {})))
             action = dict(schema_version="0.1", **harness.identity, world_kind="observed", type="EEChunkAction",
                 action_id=f"{delegation_id}-chunk-{index:03d}",
                 based_on_observation_id=harness.latest["observation_id"], frame_id=FRAME_ID,
@@ -834,6 +887,12 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
                    final_observation_id=final_observation, ik_failed_steps=ik, last_policy_action=_last_action(last_row))
     if monitor is not None:
         receipt["monitor"] = {key: value for key, value in monitor.items() if key != "streak"}
+    if mc_log is not None:
+        scores = [item["q_l2"] for item in mc_log]
+        receipt["atom_mc"] = dict(min_probability=settings.atom_mc_min_probability,
+                                  prompt=getattr(settings, "atom_mc_prompt", "l2_only"), inferences=mc_log,
+                                  q_l2_first=scores[0] if scores else None, q_l2_min=min(scores) if scores else None,
+                                  q_l2_last=scores[-1] if scores else None)
     if atom_updates is not None:
         receipt["atom_updates"] = atom_updates
     if tracker is not None:

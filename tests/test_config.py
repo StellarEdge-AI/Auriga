@@ -1147,6 +1147,9 @@ class RoboColiseumSharedFieldSnapshotTests(unittest.TestCase):
     REFERENCE = ROOT / 'tests' / 'fixtures' / 'config_snapshot_keys_a74e905.json'
     DEFAULTS = {('model', 'route_failover'): {'routes': [], 'failures': 2, 'primary': 'primary', 'start_route': 0,
                                               'primary_probe_interval_s': 600, 'retry_delay_cap_s': 5}}
+    # wall_oss fields of the Atom confidence judge: omitted at their defaults as well, so that snapshots keep the keys
+    # of a checkout without the judge (tests/test_atom_mc_unset_identity.py).
+    CONFIDENCE = (('wall_oss', 'atom_mc_min_probability'), ('wall_oss', 'atom_mc_prompt'))
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -1155,7 +1158,7 @@ class RoboColiseumSharedFieldSnapshotTests(unittest.TestCase):
 
     def test_the_rule_covers_exactly_the_shared_fields_in_every_environment(self):
         from auriga.core.config import OMITTED_DEFAULT_FIELDS, OMITTED_DEFAULT_SECTIONS, POLICY_CONFIG_KEPT_DEFAULTS
-        self.assertEqual(OMITTED_DEFAULT_FIELDS, {key: None for key in self.DEFAULTS})
+        self.assertEqual(OMITTED_DEFAULT_FIELDS, {key: None for key in (*self.DEFAULTS, *self.CONFIDENCE)})
         self.assertEqual({name: carried for name, (_, carried) in OMITTED_DEFAULT_SECTIONS.items()},
                          {'robocasa': None, 'robocoliseum': 'robocoliseum', 'storage': None})
         self.assertEqual(POLICY_CONFIG_KEPT_DEFAULTS, ('storage', 'model.route_failover'))
@@ -1195,6 +1198,9 @@ class RoboColiseumSharedFieldSnapshotTests(unittest.TestCase):
                 # the unused agent and robocasa sections.
                 previous = Section.to_dict(config)
                 previous.pop('agent'), previous.pop('robocasa')
+                # The confidence fields did not exist then: omitted at their defaults, the file keeps those bytes.
+                for section, key in self.CONFIDENCE:
+                    previous[section].pop(key)
                 self.assertEqual(json.dumps(kept, indent=2), json.dumps(previous, indent=2))
                 self.assertEqual(kept['storage'], config.storage.to_dict())
                 for (section, key), value in self.DEFAULTS.items():

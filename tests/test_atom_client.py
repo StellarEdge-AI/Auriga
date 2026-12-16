@@ -99,6 +99,94 @@ class AtomSessionCheck(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "at_least_33"):
             session.infer(images(0), STATE, STEP, NATIVE)
 
+    def test_mc_requires_current_l2_and_finite_score(self):
+        server, session = self.session()
+        session.add_frames([images(0)["cam_head"]])
+        original = session.client.request
+        for invalid in (None, True, float("nan"), float("inf"), -0.01, 1.01):
+            def malformed(*args, **kwargs):
+                reply = original(*args, **kwargs)
+                reply["payload"]["q_l2"] = invalid
+                return reply
+            session.client.request = malformed
+            with self.assertRaisesRegex(ValueError, "invalid_atom_q_l2"):
+                session.infer(images(0), STATE, STEP, NATIVE, mc_remaining_steps=12)
+        server, delegated_only = self.session(levels="l3")
+        delegated_only.add_frames([images(0)["cam_head"]])
+        with self.assertRaisesRegex(ValueError, "requires_current_subtask"):
+            delegated_only.infer(images(0), STATE, STEP, NATIVE, mc_remaining_steps=12)
+        for native in (NATIVE, None, "  "):
+            with self.subTest(native=native), self.assertRaisesRegex(ValueError, "requires_current_subtask"):
+                session.infer(images(0), STATE, NATIVE, native, mc_remaining_steps=12)
+
+    def test_as_sent_payload_equals_unscored_payload_plus_the_scoring_field(self):
+        import pickle
+        atom = {"left": "Move the left gripper above the red apple.", "right": None}
+        cases = [("model_choice", dict(global_task=NATIVE, sub_task=STEP, atom=atom)),
+                 ("model_choice", dict(global_task=NATIVE, sub_task=STEP, atom=atom, omit_global_task=True)),
+                 ("model_choice", dict(global_task=NATIVE, sub_task=STEP, omit_global_task=False)),
+                 ("l3_l2", None)]
+        for levels, task_levels in cases:
+            with self.subTest(levels=levels, task_levels=task_levels):
+                sent = []
+                for mc in ({}, dict(mc_remaining_steps=12, mc_prompt="as_sent")):
+                    server, session = self.session(levels=levels)
+                    session.add_frames([images(0)["cam_head"]])
+                    prediction = session.infer(images(0), STATE, STEP, NATIVE, task_levels, **mc)
+                    sent.append((dict(server.observations[-1]), prediction))
+                (plain, unscored), (scored, prediction) = sent
+                self.assertEqual(scored.pop("atom_l2_mc_v1"), {"remaining_steps": 12, "prompt": "as_sent"})
+                self.assertEqual(pickle.dumps(sorted(scored.items())), pickle.dumps(sorted(plain.items())))
+                self.assertEqual(scored["sub_tasks"], [STEP])
+                self.assertEqual(prediction["q_l2"], 0.75)
+                self.assertEqual(prediction["l3_sent"], not scored.get("omit_global_task", False))
+                self.assertEqual(prediction["task_levels"], unscored["task_levels"])
+                self.assertNotIn("q_l2", unscored)
+                self.assertNotIn("l3_sent", unscored)
+
+    def test_as_sent_refuses_a_request_without_current_l2(self):
+        for levels, task_levels, instruction in (
+                ("model_choice", dict(global_task=NATIVE, atom={"left": "hold", "right": None}), STEP),
+                ("l3_l2", None, NATIVE),  # the command is the native task: no Sub Task
+                ("l3", None, STEP)):
+            with self.subTest(levels=levels):
+                server, session = self.session(levels=levels)
+                session.add_frames([images(0)["cam_head"]])
+                with self.assertRaisesRegex(ValueError, "requires_current_subtask"):
+                    session.infer(images(0), STATE, instruction, NATIVE, task_levels, mc_remaining_steps=12,
+                                  mc_prompt="as_sent")
+                self.assertEqual(server.observations, [])
+        server, session = self.session()
+        session.add_frames([images(0)["cam_head"]])
+        for kwargs in (dict(mc_prompt="as_sent"), dict(mc_remaining_steps=12, mc_prompt="l3"),
+                       dict(mc_remaining_steps=0, mc_prompt="as_sent")):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                session.infer(images(0), STATE, STEP, NATIVE, **kwargs)
+        self.assertEqual(server.observations, [])
+
+    def test_l2_only_scoring_is_unchanged_by_the_prompt_option(self):
+        sent = []
+        for mc in (dict(mc_remaining_steps=12), dict(mc_remaining_steps=12, mc_prompt="l2_only")):
+            server, session = self.session(levels="model_choice")
+            session.add_frames([images(0)["cam_head"]])
+            prediction = session.infer(images(0), STATE, "rendered task", None, dict(sub_task=STEP), **mc)
+            sent.append(server.observations[-1])
+            self.assertNotIn("l3_sent", prediction)
+        self.assertEqual(sent[0]["atom_l2_mc_v1"], {"remaining_steps": 12})
+        import pickle
+        self.assertEqual(pickle.dumps(sorted(sent[0].items())), pickle.dumps(sorted(sent[1].items())))
+
+    def test_scored_model_choice_uses_explicit_subtask(self):
+        server, session = self.session(levels="model_choice")
+        session.add_frames([images(0)["cam_head"]])
+        levels = dict(sub_task=STEP)
+        prediction = session.infer(images(0), STATE, "rendered task", None, levels, mc_remaining_steps=12)
+        obs = server.observations[-1]
+        self.assertEqual((obs["instruction"], obs["sub_tasks"], obs["omit_global_task"]), (STEP, [STEP], True))
+        self.assertEqual(prediction["task_levels"]["l3"], None)
+        with self.assertRaisesRegex(ValueError, "l2_only_prompt"):
+            session.infer(images(0), STATE, STEP, NATIVE, dict(levels, atom={"left": "hold"}), mc_remaining_steps=12)
+
 
 @unittest.skipUnless(HAVE_DEPENDENCIES, "msgpack, msgpack_numpy and websockets are policy-client dependencies")
 class AtomBridgeCheck(unittest.TestCase):
@@ -114,10 +202,17 @@ class AtomBridgeCheck(unittest.TestCase):
                                  ("Atom", "l3_l2"))
                 policy.reset(task_id="classify_objects", context_key="ctx-5")
                 first = write_capture(directory, "first", [images()["cam_head"]])
-                result = policy.infer([first], STEP, NATIVE)
+                result = policy.infer([first], STEP, NATIVE, mc_remaining_steps=300)
+                self.assertEqual(result["q_l2"], 0.75)
+                self.assertEqual(server.observations[-1]["atom_l2_mc_v1"], {"remaining_steps": 300})
+                self.assertEqual(server.observations[-1]["instruction"], STEP)
+                self.assertEqual(server.observations[-1]["sub_tasks"], [STEP])
+                self.assertTrue(server.observations[-1]["omit_global_task"])
                 self.assertEqual((result["sim_frame"], result["chunk_length"]), (0, 32))
                 chunk = write_capture(directory, "chunk", [images(3)["cam_head"]] * 24)
                 result = policy.infer([chunk], STEP, NATIVE)
+                self.assertNotIn("q_l2", result)
+                self.assertNotIn("atom_l2_mc_v1", server.observations[-1])
                 self.assertEqual((result["sim_frame"], result["recent_frame_ids"]), (24, [0, 4, 8, 12, 16, 20]))
                 self.assertEqual(server.errors, [])
                 self.assertEqual(server.observations[-1]["sub_tasks"], [STEP])
