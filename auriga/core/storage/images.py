@@ -23,7 +23,8 @@ def store_image_settings(store, settings=None):
     if saved is not None:
         value = image_settings(saved)
         # A pre-policy run must retain the image behavior it actually used.
-        missing = {key: off for key, off in (("reuse_exact_images", False), ("trim_max_inline_images", 0))
+        missing = {key: off for key, off in (("reuse_exact_images", False), ("trim_max_inline_images", 0),
+                                             ("trim_mode", "window"))
                    if key not in saved}
         if missing:
             value.update(missing)

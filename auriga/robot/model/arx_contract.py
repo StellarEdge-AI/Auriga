@@ -154,6 +154,31 @@ def validate_ee_chunk(action):
         raise ValueError("invalid_ik_failure_stop_steps")
     if type(action.get("policy_capture", False)) is not bool:
         raise ValueError("invalid_policy_capture_flag")
+    locked_arms = action.get("locked_arms")
+    if locked_arms is not None:
+        if (not isinstance(locked_arms, list) or not 1 <= len(locked_arms) <= 2
+                or len(set(locked_arms)) != len(locked_arms)
+                or any(side not in ("left", "right") for side in locked_arms)):
+            raise ValueError("invalid_ee_chunk_locked_arms")
+    locked_targets = action.get("locked_arm_targets")
+    if locked_targets is not None:
+        if not isinstance(locked_targets, dict) or any(side not in ("left", "right") for side in locked_targets):
+            raise ValueError("invalid_ee_chunk_locked_arm_targets")
+        for side, spec in locked_targets.items():
+            if not isinstance(spec, dict):
+                raise ValueError("invalid_ee_chunk_locked_arm_targets")
+            pose = spec.get("ee_pose")
+            grip = spec.get("ee_joint_state")
+            if (not isinstance(pose, list) or len(pose) != 7
+                    or any(isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x) for x in pose)):
+                raise ValueError("invalid_ee_chunk_locked_arm_targets")
+            if abs(math.sqrt(sum(x * x for x in pose[3:])) - 1) > 1e-3:
+                raise ValueError("invalid_pose: locked arm quaternion must be normalized")
+            if any(abs(x) > EE_CHUNK_ENVELOPE_M for x in pose[:3]):
+                raise ValueError("out_of_bounds: locked arm EE target outside envelope")
+            if (not isinstance(grip, list) or len(grip) != 1
+                    or isinstance(grip[0], bool) or not isinstance(grip[0], (int, float)) or not math.isfinite(grip[0])):
+                raise ValueError("invalid_ee_chunk_locked_arm_targets")
     if not isinstance(action.get("policy_provenance"), dict) or not action["policy_provenance"]:
         raise ValueError("ee_chunk_requires_policy_provenance")
     return rows

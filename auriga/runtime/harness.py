@@ -136,6 +136,7 @@ class Harness:
         self.actor_output = ActorOutput(store, self.actor_presentation, actor_payload_profile,
                                         stage_execution=getattr(robot, "stage_execution", ARX_STAGE_EXECUTION))
         self._lean_compact = None
+        self.manual_action_epoch = 0
         if getattr(self.config.features, "lean_compact", False):
             from ..core.presentation.lean_compact import LeanCompact
             projection = getattr(self.config.features, "lean_projection", False)
@@ -494,6 +495,7 @@ class Harness:
             self.started_at = self.last_native_progress_at = time.monotonic()
             self.model_wait_at_start = self.model_wait_at_native_progress = getattr(getattr(self, "model_proxy", None), "model_wait_seconds", 0.0)
             self.failed_paths.clear()
+            self.manual_action_epoch = 0
             self.store.set_state("runtime","identity",dict(self.identity))
             self.store.set_state("runtime","reset",dict(**self.identity,status="starting"))
             self.store.event("environment.reset_requested",{"previous_identity":previous,"seed":seed,"layout_id":layout_id})
@@ -523,6 +525,11 @@ class Harness:
         it instead of entering the receipt, the store or any actor projection.
         """
         result = self._execute(action, correlation, policy_capture=policy_capture)
+        if (action.get("type") != "EEChunkAction"
+                and isinstance(result, dict)
+                and isinstance(result.get("receipt"), dict)
+                and (result["receipt"].get("executed_native_steps") or 0) > 0):
+            self.manual_action_epoch += 1
         self._adapter.after_execute(self, result, correlation)
         return result
 

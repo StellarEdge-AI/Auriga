@@ -51,6 +51,18 @@ Judge the progress over the whole sequence, not only the last interval, against 
 Reply with JSON only: {{"verdict": "normal" | "done" | "takeover", "confidence": 0.0-1.0, "completed": "<what of the sub-instruction is already done>", "reason": "<one short sentence>"}}"""
 
 
+SEQUENCE_TEXT_GOAL_AWARE = """Overall task: {task}
+Sub-instruction given to the policy: {instruction}{note}
+Budget: the policy has used {steps} of the {budget} policy steps of this delegation ({pct}% used, {left} left; 25 steps per second).
+Images, oldest first: the head camera at the start of this delegation (step 0){history}; then the current {cameras}.
+
+Judge progress against PHYSICAL SUBGOAL ACHIEVEMENT over the whole sequence (do not penalize valid arm choice or interchangeable equivalent target objects of the same class that advance the overall task):
+- done: ONLY when the cameras show the physical end state of the sub-instruction is actually achieved and stable (e.g. object visibly seated/supported/upright/engaged at its destination, not fallen, tipped, hovering, or missed). NEVER return done merely because the gripper opened or retreated empty; if the gripper retreated while the object missed, fell, or remained unplaced, return takeover instead.
+- normal: physical progress is advancing toward the subgoal and the rest fits in the budget left. Approaching, grasping, lifting, carrying, adjusting alignment, short pauses, or acting on an interchangeable valid object of the same class are normal.
+- takeover: progress is clearly stalled or failing over the sequence — e.g. the same failed grasp/place attempt is repeated with no net improvement, an object was dropped/tipped/knocked away and is not being recovered, the arm is oscillating without approaching any valid target, the gripper retreated empty leaving the subgoal unmet, or the remaining budget is clearly insufficient.
+Reply with JSON only: {{"verdict": "normal" | "done" | "takeover", "confidence": 0.0-1.0, "completed": "<physical state already achieved>", "reason": "<one short sentence>"}}"""
+
+
 def sequence_prompt(context):
     budget = max(1, int(context.get("budget") or 1))
     steps = int(context.get("steps") or 0)
@@ -58,11 +70,12 @@ def sequence_prompt(context):
              "cam_right_wrist": "right wrist camera"}
     cameras = [names[camera] for camera, _ in CAMERAS if camera in context.get("cameras", ())]
     note = f"\nAgent's note for this sub-instruction: {context['note']}" if context.get("note") else ""
-    return SEQUENCE_TEXT.format(task=context.get("task_instruction") or "unknown", instruction=context["instruction"],
-                                note=note, steps=steps, budget=budget, pct=round(100 * steps / budget),
-                                left=max(0, budget - steps),
-                                history="".join(f", at step {s}" for s in context.get("history_steps", ())[1:]),
-                                cameras=", ".join(cameras) or "cameras")
+    template = SEQUENCE_TEXT_GOAL_AWARE if context.get("goal_aware") else SEQUENCE_TEXT
+    return template.format(task=context.get("task_instruction") or "unknown", instruction=context["instruction"],
+                           note=note, steps=steps, budget=budget, pct=round(100 * steps / budget),
+                           left=max(0, budget - steps),
+                           history="".join(f", at step {s}" for s in context.get("history_steps", ())[1:]),
+                           cameras=", ".join(cameras) or "cameras")
 
 
 def _mime(data):
@@ -112,19 +125,29 @@ def parse_verdict(text):
 class GptProgressMonitor:
     """One OpenAI-compatible chat/completions request per check; never raises from ``check``."""
 
-    def __init__(self, base_url, key, model, timeout_s=120.0, retries=2):
+    def __init__(self, base_url, key, model, timeout_s=120.0, retries=2, *,
+                 reasoning_effort=None, max_tokens=400, goal_aware=False):
         self.url = base_url.rstrip("/") + "/chat/completions"
         self._key, self.model, self.timeout_s, self.retries = key, model, timeout_s, retries
+        self.reasoning_effort = reasoning_effort
+        self.max_tokens = max_tokens
+        self.goal_aware = bool(goal_aware)
 
     @classmethod
     def from_settings(cls, settings):
         return cls(settings.monitor_base_url, read_key(settings.monitor_key_file), settings.monitor_model,
-                   settings.monitor_timeout_s)
+                   settings.monitor_timeout_s,
+                   reasoning_effort=getattr(settings, "monitor_reasoning_effort", None),
+                   max_tokens=getattr(settings, "monitor_max_tokens", 400),
+                   goal_aware=getattr(settings, "monitor_goal_aware", False))
 
     def check(self, context, images):
         """context: task_instruction, instruction, note, steps, budget, history_steps; images: {name: bytes} with the
         current cameras and 'history' (list of head images, oldest first, the first at the call start)."""
-        text = sequence_prompt(dict(context, cameras=tuple(name for name in images if name != "history")))
+        prompt_ctx = dict(context, cameras=tuple(name for name in images if name != "history"))
+        if self.goal_aware and "goal_aware" not in prompt_ctx:
+            prompt_ctx["goal_aware"] = True
+        text = sequence_prompt(prompt_ctx)
         if context.get("addendum"):
             text += "\n" + context["addendum"]
         ordered = list(images.get("history") or []) + [images.get(camera) for camera, _ in CAMERAS]
@@ -133,9 +156,15 @@ class GptProgressMonitor:
             if data:
                 content.append(dict(type="image_url", image_url=dict(
                     url=f"data:{_mime(data)};base64,{base64.b64encode(data).decode()}")))
-        body = json.dumps(dict(model=self.model, messages=[dict(role="system", content=SYSTEM),
-                                                           dict(role="user", content=content)])).encode()
+        payload = dict(model=self.model, messages=[dict(role="system", content=SYSTEM),
+                                                   dict(role="user", content=content)])
+        if self.reasoning_effort is not None:
+            payload["reasoning_effort"] = self.reasoning_effort
+        if self.max_tokens != 400:
+            payload["max_tokens"] = self.max_tokens
+        body = json.dumps(payload).encode()
         started, error = time.monotonic(), None
+        dropped_effort = False
         for attempt in range(self.retries + 1):
             try:
                 request = urllib.request.Request(self.url, data=body, headers={
@@ -148,6 +177,15 @@ class GptProgressMonitor:
                 result = parse_verdict(response["choices"][0]["message"]["content"])
                 return dict(result, usage=response.get("usage"), latency_s=round(time.monotonic() - started, 2),
                             attempts=attempt + 1, model=self.model)
+            except urllib.error.HTTPError as exc:
+                error = f"{type(exc).__name__}: {exc}"[:300]
+                if exc.code == 400 and not dropped_effort and "reasoning_effort" in payload:
+                    payload.pop("reasoning_effort", None)
+                    body = json.dumps(payload).encode()
+                    dropped_effort = True
+                    continue
+                if attempt < self.retries:
+                    time.sleep(2.0 * (attempt + 1))
             except Exception as exc:  # network, provider or parse error: retry, then report as an error
                 error = f"{type(exc).__name__}: {exc}"[:300]
                 if attempt < self.retries:

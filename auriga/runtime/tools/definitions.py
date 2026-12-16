@@ -412,8 +412,8 @@ def _describe_request(schema, descriptions):
                 definition['description'] = descriptions[field]
 
 
-def _with_input_guide(item):
-    """Keep field meaning/defaults/bounds in the tool itself on every transport."""
+def input_guide_entries(schema):
+    """Build per-field guide lines (meaning, units, defaults, bounds, branch rules) from an inputSchema."""
     from ...core.contracts import canonical
     fields = {}
 
@@ -506,7 +506,7 @@ def _with_input_guide(item):
             selected = condition(node.get('if', {}), path)
             visit(node['else'], path, selected_context(context, 'not (' + selected + ')' if selected else ''), structural=False)
 
-    visit(item['inputSchema'])
+    visit(schema)
     guide = []
     for path, entry in fields.items():
         parts = []
@@ -517,12 +517,30 @@ def _with_input_guide(item):
                 qualifier = '' if '' in contexts or category == 'help' and len(entry[category]) == 1 else '[' + ' or '.join(sorted(contexts)) + '] '
                 parts.append(qualifier + text + ('.' if category == 'rules' else ''))
         guide.append(path + ': ' + ' '.join(parts))
+    return guide
+
+
+def _with_input_guide(item):
+    """Keep field meaning/defaults/bounds in the tool itself on every transport."""
+    guide = input_guide_entries(item['inputSchema'])
     if guide:
         item['description'] += '\nInput field guide (use only fields applicable to the selected mode/kind):\n' + '\n'.join(guide)
     return item
 
 
-def _describe_public(item, vggt_height=False, object_table=False, scene3d=False, per_robot_frames=False):
+def _geometry_kind_index(request_schema):
+    kinds = []
+    for branch in request_schema.get('oneOf', []):
+        kind_spec = (branch.get('properties') or {}).get('kind') or {}
+        if 'const' in kind_spec:
+            kinds.append(str(kind_spec['const']))
+        elif isinstance(kind_spec.get('enum'), list):
+            kinds.extend(str(k) for k in kind_spec['enum'])
+    return list(dict.fromkeys(kinds))
+
+
+def _describe_public(item, vggt_height=False, object_table=False, scene3d=False, per_robot_frames=False,
+                     *, include_input_guide=True):
     from ...core.contracts import canonical
     name, schema = item["name"], item["inputSchema"]
     overrides, examples = item.pop("_field_help", None) or {}, item.pop("_examples", None)
@@ -572,12 +590,44 @@ def _describe_public(item, vggt_height=False, object_table=False, scene3d=False,
     if examples or name in PUBLIC_EXAMPLES:
         schema["examples"] = examples or deepcopy(PUBLIC_EXAMPLES[name])
         item["description"] += " Examples (replace IDs/pixels with actual saved evidence): " + " ; ".join(canonical(example) for example in schema["examples"])
+    if not include_input_guide:
+        if name == "geometry_query":
+            req_schema = schema.get("properties", {}).get("request", {})
+            kinds = _geometry_kind_index(req_schema)
+            if kinds:
+                item["description"] += (
+                    " Available request.kind values: " + ", ".join(kinds)
+                    + ". Full per-field descriptions live in inputSchema and tool_guide(tool='geometry_query', topic='<kind>')."
+                )
+        return item
     return _with_input_guide(item)
+
+
+_LAYERED_DEFERRED_TOOLS = frozenset({"operation_memory", "robot_contact_overlay", "history_list_actions"})
+
+
+def _tool_guide_definition():
+    item = tool(
+        "tool_guide",
+        "Read the complete per-field input guide (meaning, physical units, defaults, bounds, branch rules) "
+        "and published examples for any tool in this layered catalog without advancing simulation.",
+        dict(
+            tool=dict(type="string", minLength=1, maxLength=128,
+                      description="Published tool name to inspect, such as 'robot_action', 'geometry_query', or 'robot_policy_delegate'."),
+            topic=dict(type="string", minLength=1, maxLength=128,
+                       description="Optional case-insensitive field or branch filter (e.g. 'triangulate', 'gripper', 'tolerance'). Omit to return all guide entries."),
+        ),
+        ("tool",),
+        defer_loading=True,
+    )
+    item["inputSchema"]["examples"] = [dict(tool="geometry_query", topic="triangulate")]
+    return item
 
 
 def public_definitions(*, vggt_height=False, object_table=False, scene3d=False, observe3d=(False, False), pose_skill=False,
                        wall_oss_gate="none", wall_oss_call_budget=2000, wall_oss_monitor=(64, 1, 0.8),
-                       wall_oss_atom=(24, "episode", "fixed"), episode_memory=False, per_robot_frames=False):
+                       wall_oss_atom=(24, "episode", "fixed"), episode_memory=False, per_robot_frames=False,
+                       catalog_profile="full_v1", task_plan_required=True):
     """Publish the same documented input contract to actor and program callers.
 
     ``episode_memory``: the run's operation memory is the episode's own (the compliance profile), and the
@@ -602,16 +652,10 @@ def public_definitions(*, vggt_height=False, object_table=False, scene3d=False, 
             min_motions = wall_oss_atom[7] if len(wall_oss_atom) > 7 else 1
             hold = wall_oss_atom[8] if len(wall_oss_atom) > 8 else 0
             # Element 9 exists only while wall_oss.atom_l1_whole_step is in force (True): texts, field help and
-            # examples only; element 10 (wall_oss.atom_l1_whole_step_narrow_own) changes the tool description only
-            # (tool_description reads both from the tuple).
+            # examples only; element 10 (wall_oss.atom_l1_whole_step_narrow_own) changes the tool description only;
+            # elements 11..12 exist only when wall_oss.atom_synergy is True.
             whole_step = delegation_gate.whole_step(wall_oss_atom)
-            # wall_oss_monitor = (policy steps between supervisor checks, consecutive takeover verdicts, call budget
-            # fraction); used by the supervised gates. wall_oss_atom = (policy steps between supervisor checks of a call
-            # with an Atom Task, atom memory mode, atom level updates[, atom global task[, atom l1 use[, atom l1 post-close
-            # steps[, atom per-call omit[, atom l1 min motions[, hold item policy steps]]]]]]); used by the Atom gates only
-            # (atom level updates 'gripper' at atom_l1_v1 adds next_motions; atom per-call omit False leaves out
-            # omit_global_task; atom l1 min motions 2, element 7, requires it and makes next_motions required; hold item
-            # policy steps > 0, element 8, allows hold items; both are diagnostic options of the earlier harness).
+            synergy = delegation_gate.synergy_enabled(wall_oss_atom)
             item["description"] = tool_description(wall_oss_gate, wall_oss_call_budget, *wall_oss_monitor,
                                                    atom=wall_oss_atom)
             if delegation_gate.requires_instruction(wall_oss_gate):
@@ -619,15 +663,16 @@ def public_definitions(*, vggt_height=False, object_table=False, scene3d=False, 
             if delegation_gate.level_fields(wall_oss_gate):
                 from ...cortex.context.atom_delegation_gate import adjust_schema, adjust_schema_l1
                 if delegation_gate.motions_only(wall_oss_gate):
-                    adjust_schema_l1(item["inputSchema"], updates, per_call_omit, min_motions, hold)
+                    adjust_schema_l1(item["inputSchema"], updates, per_call_omit, min_motions, hold, synergy=synergy)
                 else:
                     adjust_schema(item["inputSchema"])
             if delegation_gate.fixed_budget(wall_oss_gate):
                 # The run fixes the call budget (wall_oss.call_budget_*); the actor does not choose one.
                 item["inputSchema"]["properties"].pop("max_policy_steps", None)
             item["_field_help"] = delegation_gate.field_help(wall_oss_gate, updates, per_call_omit, min_motions, hold,
-                                                             whole_step)
-            item["_examples"] = delegation_gate.examples(wall_oss_gate, updates, min_motions, hold, whole_step)
+                                                             whole_step, synergy=synergy)
+            item["_examples"] = delegation_gate.examples(wall_oss_gate, updates, min_motions, hold, whole_step,
+                                                         synergy=synergy)
         if name == "robot_observe" and any(observe3d[:2]):
             from ...perception.external.obs3d import catalogue_sentence
             item["description"] += catalogue_sentence(*observe3d)
@@ -660,15 +705,30 @@ def public_definitions(*, vggt_height=False, object_table=False, scene3d=False, 
             operation_schema["properties"]["evidence_mode"] = dict(type="string", enum=["operation"])
             operation_schema["required"].append("evidence_mode")
             item["inputSchema"] = dict(type="object", oneOf=[image_schema, operation_schema])
-        selected.append(_describe_public(item, vggt_height, object_table, scene3d, per_robot_frames)
-                        if (vggt_height or object_table or scene3d or per_robot_frames) else _describe_public(item))
-    selected.append(_with_input_guide(deepcopy(ROBOT_ACTION_TOOL)))
-    selected.append(_describe_public(dict(type="function", name="operation_memory",
+        include_guide = catalog_profile != "layered_v1"
+        described = (_describe_public(item, vggt_height, object_table, scene3d, per_robot_frames,
+                                      include_input_guide=include_guide)
+                     if (vggt_height or object_table or scene3d or per_robot_frames)
+                     else _describe_public(item, include_input_guide=include_guide))
+        if catalog_profile == "layered_v1":
+            if name in _LAYERED_DEFERRED_TOOLS or (name == "task_plan" and not task_plan_required):
+                described["deferLoading"] = True
+        selected.append(described)
+    action_def = deepcopy(ROBOT_ACTION_TOOL)
+    selected.append(_with_input_guide(action_def) if catalog_profile != "layered_v1" else action_def)
+    op_memory = _describe_public(dict(type="function", name="operation_memory",
             description=EPISODE_MEMORY_DESCRIPTION if episode_memory else MEMORY_DESCRIPTION,
             inputSchema=dict(type="object", properties=dict(request=dict(type="object",
                 description=EPISODE_REQUEST_DESCRIPTION if episode_memory else REQUEST_DESCRIPTION)),
-                required=["request"], additionalProperties=False))))
+                required=["request"], additionalProperties=False)),
+            include_input_guide=catalog_profile != "layered_v1")
+    if catalog_profile == "layered_v1":
+        op_memory["deferLoading"] = True
+    selected.append(op_memory)
     if pose_skill:
         from ...perception.external.pose_skill import definition as pose_plan_definition
-        selected.append(_with_input_guide(pose_plan_definition()))
+        pose_def = pose_plan_definition()
+        selected.append(_with_input_guide(pose_def) if catalog_profile != "layered_v1" else pose_def)
+    if catalog_profile == "layered_v1":
+        selected.append(_tool_guide_definition())
     return selected

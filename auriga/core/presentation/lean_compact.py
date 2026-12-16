@@ -44,7 +44,7 @@ import threading
 
 from ..contracts import canonical
 
-TOOLS = frozenset({"robot_action", "program_run", "robot_observe", "history_view_observation"})
+TOOLS = frozenset({"robot_action", "program_run", "robot_observe", "history_view_observation", "robot_policy_delegate"})
 TEXT_TYPES = frozenset({"inputText", "input_text", "text"})
 ENCODING = ("tables: rows follow columns, null=absent, const=same in every row, @arm=row's arm; "
             "unchanged/omitted=as first shown")

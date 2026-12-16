@@ -495,7 +495,10 @@ class CodexSession(AgentSession):
                                            namespace=DYNAMIC_TOOL_NAMESPACE)
         if getattr(self, "lean_projection", False) and isinstance(result.get("input"), list):
             from ...core.presentation.lean_projection import project_request
-            result = project_request(result, self.lean_projection_k, getattr(self, "lean_projection_block", 0))
+            keep_fn = getattr(self, "lean_pinned_calls", None)
+            keep = keep_fn() if callable(keep_fn) else ()
+            result = project_request(result, self.lean_projection_k, getattr(self, "lean_projection_block", 0),
+                                     keep=keep)
         if getattr(self, "request_dump_limit", 0) and isinstance(request.get("input"), list):
             self._dump_request(request, result)
         return result
@@ -700,6 +703,7 @@ class CodexSession(AgentSession):
                     max_retries=DEFAULT_MAX_RETRIES, on_event=on_event,
                     image_reuse=self.image_settings["reuse_exact_images"],
                     image_trim=self.image_settings["trim_oversized_requests"],
+                    image_trim_mode=self.image_settings.get("trim_mode", "window"),
                     max_inline_images=self.image_settings["trim_max_inline_images"],
                     transport_recovery=recovery, recovery_gate=self._transport_recovery_block,
                     request_context=self._task_decision_context, request_projection=self._present_model_request,

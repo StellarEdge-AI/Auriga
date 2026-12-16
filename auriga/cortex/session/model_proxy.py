@@ -765,7 +765,7 @@ class ModelRequestProxy:
     SHUTDOWN_TERMINAL_GRACE_S = 2.0       # seconds close() waits for cancelled handlers' terminals
     def __init__(self, upstream_url, *, max_requests=DEFAULT_REQUEST_BUDGET, request_timeout_s=None,
                  max_retries=None, on_event=None, on_limit=None, metrics_path=None, image_reuse=False,
-                 image_trim=True, request_projection=None, upstream_auth_headers=None, request_context=None,
+                 image_trim=True, image_trim_mode="window", request_projection=None, upstream_auth_headers=None, request_context=None,
                  max_inline_images=0, transport_recovery=None, recovery_gate=None,
                  wire=None, default_thread_id=None, on_context_discontinuity=None, model_aliases=None,
                  http_503_provider_unavailable=False, request_repair=None, route_failover=None,
@@ -836,6 +836,9 @@ class ModelRequestProxy:
         if type(image_trim) is not bool:
             raise ValueError("model_proxy_image_trim_requires_boolean")
         self.image_trim = image_trim
+        if image_trim_mode not in ("window", "anchor_preserving"):
+            raise ValueError("model_proxy_invalid_image_trim_mode")
+        self.image_trim_mode = image_trim_mode
         if type(max_inline_images) is not int or not (max_inline_images == 0 or max_inline_images >= MIN_TRIM_IMAGE_LIMIT):
             raise ValueError("model_proxy_invalid_inline_image_limit")
         self.max_inline_images = max_inline_images
@@ -1842,13 +1845,24 @@ class ModelRequestProxy:
                 state["process"] = None
             info = result or {}
             response = info.get("result", {})
+            attempt_evidence = state.pop("attempt_evidence", dict(usage=None, usage_known=False))
+            usage = attempt_evidence.get("usage")
+            instr_uncached = None
+            if isinstance(usage, dict):
+                attribution = usage.get("attribution")
+                if isinstance(attribution, dict):
+                    req_fields = attribution.get("request_fields")
+                    if isinstance(req_fields, dict) and isinstance(req_fields.get("instructions"), dict):
+                        instr_uncached = req_fields["instructions"].get("uncached_tokens")
+            extra_telemetry = (dict(instructions_uncached_tokens=instr_uncached)
+                               if isinstance(instr_uncached, int) else {})
             self._record("model_request_finished", **identity, http_status=response.get("status"),
                          elapsed_s=time.monotonic()-started, first_upstream_byte_s=info.get("first_upstream_byte_s"),
                          incoming_bytes=info.get("incoming_bytes"), outgoing_bytes=0,
                          transport_complete=bool(result and not response.get("error_type")),
                          timed_out=False, phase=phase,
                          **response.get("transport_metadata", {}),
-                         **state.pop("attempt_evidence", dict(usage=None, usage_known=False)))
+                         **attempt_evidence, **extra_telemetry)
 
     # Compatibility delegates (Responses request shape); the relay itself uses ``self.wire``.
     @staticmethod
@@ -1926,35 +1940,63 @@ class ModelRequestProxy:
         count_over = bool(limit) and image_count(working) > limit
         reason = "body_bytes_and_image_count" if bytes_over and count_over else "image_count" if count_over else "body_bytes"
         if self.image_trim and (bytes_over or count_over) and total_images > 8:
-            target_bytes = wire.trim_target_bytes
-            target_images = limit * 2 // 3
-            tail_candidates = [b for b in step_boundaries if b <= total_images - 12]
-            new_wm = max(watermark, tail_candidates[-1] if tail_candidates else max(0, total_images - 12))
-            if watermark == 0 and new_wm > 0:
-                need_bytes = len(encoded) - target_bytes if bytes_over else 0
-                need_images = image_count(working) - target_images if count_over else 0
-                saved, removed, raw_start = 0, 0, new_wm
-                for idx in range(new_wm - 1, -1, -1):
-                    parts, part_idx = locations[idx]
-                    saved += wire.image_part_size(parts[part_idx])
-                    removed += 1
-                    raw_start = idx
-                    if saved >= need_bytes and removed >= need_images:
-                        break
-                prefix_candidates = [b for b in step_boundaries if 0 < b <= raw_start and b < new_wm]
-                start_idx = prefix_candidates[-1] if prefix_candidates else 0
-            watermark = new_wm
-            working, encoded, image_stats = render(start_idx, watermark)
-            while ((bytes_over and len(encoded) > target_bytes)
-                   or (count_over and image_count(working) > target_images)):
-                if start_idx > 0:
-                    lower = [b for b in step_boundaries if 0 < b < start_idx]
-                    start_idx = lower[-1] if lower else 0
-                elif total_images - watermark > 8:
-                    watermark = min(total_images - 8, max(watermark + 4, total_images - 8))
-                else:
-                    break
+            if self.image_trim_mode == "anchor_preserving":
+                # Keep the initial observation anchor pinned (never splice backward into an already-cached prefix
+                # unless forward eviction cannot satisfy the hard provider limit) and clear generous headroom in
+                # one monotonic forward advance of watermark.
+                target_bytes = wire.trim_target_bytes * 3 // 4
+                target_images = max(8, limit // 2) if limit else 0
+                anchor_candidates = [b for b in step_boundaries if 0 < b < total_images - 8]
+                pinned_anchor = anchor_candidates[0] if anchor_candidates else 0
+                if watermark == 0:
+                    start_idx = pinned_anchor
+                tail_candidates = [b for b in step_boundaries if b <= total_images - 8]
+                new_wm = max(watermark, tail_candidates[-1] if tail_candidates else max(0, total_images - 8))
+                if new_wm > watermark and new_wm - watermark < 12:
+                    wider = [b for b in step_boundaries if b <= total_images - 6]
+                    if wider and wider[-1] > new_wm:
+                        new_wm = wider[-1]
+                watermark = max(start_idx, new_wm)
                 working, encoded, image_stats = render(start_idx, watermark)
+                while ((bytes_over and len(encoded) > target_bytes)
+                       or (count_over and image_count(working) > target_images)):
+                    if total_images - watermark > 6:
+                        watermark = min(total_images - 6, max(watermark + 6, total_images - 6))
+                    elif start_idx > 0:
+                        start_idx = 0
+                    else:
+                        break
+                    working, encoded, image_stats = render(start_idx, watermark)
+            else:
+                target_bytes = wire.trim_target_bytes
+                target_images = limit * 2 // 3
+                tail_candidates = [b for b in step_boundaries if b <= total_images - 12]
+                new_wm = max(watermark, tail_candidates[-1] if tail_candidates else max(0, total_images - 12))
+                if watermark == 0 and new_wm > 0:
+                    need_bytes = len(encoded) - target_bytes if bytes_over else 0
+                    need_images = image_count(working) - target_images if count_over else 0
+                    saved, removed, raw_start = 0, 0, new_wm
+                    for idx in range(new_wm - 1, -1, -1):
+                        parts, part_idx = locations[idx]
+                        saved += wire.image_part_size(parts[part_idx])
+                        removed += 1
+                        raw_start = idx
+                        if saved >= need_bytes and removed >= need_images:
+                            break
+                    prefix_candidates = [b for b in step_boundaries if 0 < b <= raw_start and b < new_wm]
+                    start_idx = prefix_candidates[-1] if prefix_candidates else 0
+                watermark = new_wm
+                working, encoded, image_stats = render(start_idx, watermark)
+                while ((bytes_over and len(encoded) > target_bytes)
+                       or (count_over and image_count(working) > target_images)):
+                    if start_idx > 0:
+                        lower = [b for b in step_boundaries if 0 < b < start_idx]
+                        start_idx = lower[-1] if lower else 0
+                    elif total_images - watermark > 8:
+                        watermark = min(total_images - 8, max(watermark + 4, total_images - 8))
+                    else:
+                        break
+                    working, encoded, image_stats = render(start_idx, watermark)
         with self.lock:
             self._image_trim_watermarks[thread_key] = (watermark, total_images)
             self._image_trim_starts[thread_key] = start_idx

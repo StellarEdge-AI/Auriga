@@ -11,6 +11,7 @@ them out of the Harness store and away from the actor.
 
 Only ``numpy`` is needed; it runs in the simulator interpreter.
 """
+import math
 from pathlib import Path
 import uuid
 
@@ -117,13 +118,72 @@ class PolicyCaptureWriter:
                     semantics="head-camera RGB after each executed native step; final three-camera RGB and EE state")
 
 
+def clamp_passive_arms(rows, locked_arms, targets):
+    """Clamp locked passive arm(s) in EEChunk rows to their motion-start native pose and gripper.
+
+    Returns ``(clamped_rows, stats)`` without mutating ``rows``. ``stats`` reports the locked arm
+    names, clamped row count, and maximum suppressed 3D position / gripper command deltas so passive
+    arm clamping is 100% transparent in receipts.
+    """
+    sides = [side for side in locked_arms if side in targets]
+    if not sides:
+        return rows, None
+    clamped = []
+    max_pos_delta_m = 0.0
+    max_grip_delta = 0.0
+    for row in rows:
+        updated = dict(row)
+        for side in sides:
+            pose_key = f"{side}_ee_pose"
+            grip_key = f"{side}_ee_joint_state"
+            target_pose = [float(v) for v in targets[side]["ee_pose"]]
+            target_grip = [float(v) for v in targets[side]["ee_joint_state"]]
+            orig_pose = row[pose_key]
+            orig_grip = row[grip_key]
+            dx = float(orig_pose[0]) - target_pose[0]
+            dy = float(orig_pose[1]) - target_pose[1]
+            dz = float(orig_pose[2]) - target_pose[2]
+            pos_delta = math.sqrt(dx * dx + dy * dy + dz * dz)
+            if pos_delta > max_pos_delta_m:
+                max_pos_delta_m = pos_delta
+            grip_delta = abs(float(orig_grip[0]) - target_grip[0])
+            if grip_delta > max_grip_delta:
+                max_grip_delta = grip_delta
+            updated[pose_key] = target_pose
+            updated[grip_key] = target_grip
+        clamped.append(updated)
+    stats = dict(
+        locked_arms=list(sides),
+        clamped_rows=len(clamped),
+        max_suppressed_pos_delta_m=round(max_pos_delta_m, 6),
+        max_suppressed_gripper_delta=round(max_grip_delta, 6),
+    )
+    return clamped, stats
+
+
 def execute_ee_chunk(adapter, action, rows, receipt, segments, progress, dispatch):
-    """Dispatch native EE rows one native step each, with transparent IK accounting.
+    """Dispatch native EE rows one native step each, with transparent IK and passive-arm accounting.
 
     ``ik_failure_stop_steps`` (optional, from the request) stops the chunk once
     either arm's native IK has failed that many consecutive steps; otherwise IK
     failures are only counted, exactly as the native interface tolerates them.
+    ``locked_arms`` (optional) clamps idle arm(s) to their motion-start native pose
+    and gripper state (``locked_arm_targets`` or measured current observation).
     """
+    locked_arms = list(action.get("locked_arms") or ())
+    if locked_arms:
+        targets = dict(action.get("locked_arm_targets") or {})
+        missing = [side for side in locked_arms if side not in targets]
+        if missing and hasattr(adapter, "env") and hasattr(adapter.env, "get_obs"):
+            _, state, _ = native_policy_frame(adapter.env.get_obs())
+            for side in missing:
+                targets[side] = dict(
+                    ee_pose=[float(v) for v in state[f"{side}_ee_pose"]],
+                    ee_joint_state=[float(v) for v in state[f"{side}_ee_joint_state"]],
+                )
+        rows, lock_stats = clamp_passive_arms(rows, locked_arms, targets)
+        if lock_stats is not None:
+            receipt["passive_arm_lock"] = lock_stats
     segments.append({"action_space": "native_ee_pose", "pose_convention": EE_CHUNK_POSE_CONVENTION,
                      "frame_id": FRAME_ID, "actions": rows, "dt_s": 1 / adapter.control_hz,
                      "native_interface": NATIVE_INTERFACE, "policy_provenance": action["policy_provenance"]})

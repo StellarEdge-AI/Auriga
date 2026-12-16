@@ -52,28 +52,6 @@ and the first plan appears in the slot created after it, so no slot is ever
 rewritten. Request n+1 is therefore again request n plus new items inside a
 block, and at a block rewrite the anchor request is still a prefix.
 
-Decision reminders (block mode only). Main's decision-context hook
-(``CodexSession._task_decision_context``) removes the previous
-"Current task decision boundary" assistant message and appends a fresh one at
-the end of every actor request. Request n then ends with an item that request
-n+1 no longer contains, so no request is ever contained in the next one and
-the block-mode extension property above is lost on every call. With block
-mode on, :func:`place_block_reminders` keeps the hook's message text but gives
-it a fixed slot, and never as the last input item (some Responses relays rarely
-reuse the cache entry of a request that ends with an assistant message, measured
-2026-10-19: 3 of 36, against 170 of 170 for requests ending with a tool
-output). Slot 0 sits directly before the task message of the first request;
-each block gets one slot, created on the first request of the block for which
-a plan is stored and placed directly before the model turn of the newest step
-(after the previous step's output). That position is where the previous
-request ended, so the creating request is still an extension of it and still
-ends with a tool output. The slot keeps the snapshot it was created with;
-reminders of earlier slots stay where they were sent. The "no plan stored"
-variant is shown only in slot 0; a block without a stored plan gets no slot,
-and the first plan appears in the slot created after it, so no slot is ever
-rewritten. Request n+1 is therefore again request n plus new items inside a
-block, and at a block rewrite the anchor request is still a prefix.
-
 Performance note (disabled by default):
 Replacing closed-block non-anchor tool outputs with short summaries and image
 placeholders discards fine-grained historical trajectory samples, full program
@@ -94,7 +72,7 @@ from .lean_compact import expand_tables
 
 PROJECTION_VERSION = "lean_projection_v2"
 SUMMARIZED_TOOLS = frozenset({"robot_action", "program_run", "robot_observe", "robot_wait",
-                              "geometry_query", "history_view_observation"})
+                              "geometry_query", "history_view_observation", "robot_policy_delegate"})
 OUTPUT_TYPES = frozenset({"function_call_output", "custom_tool_call_output"})
 CALL_TYPES = frozenset({"function_call", "custom_tool_call"})
 IMAGE_TYPES = frozenset({"input_image", "inputImage", "image"})
@@ -397,9 +375,46 @@ def _summary_robot_wait(value, arguments):
     return result
 
 
+def _summary_robot_policy_delegate(value, arguments):
+    receipt = value.get("receipt") if isinstance(value.get("receipt"), dict) else {}
+    request = value.get("request") if isinstance(value.get("request"), dict) else {}
+    result = {key: receipt.get(key) for key in (
+        "delegation_id", "status", "stop_reason", "policy_steps_used", "max_policy_steps",
+        "inference_calls", "motions_given", "motion_reached", "final_observation_id",
+        "ik_failed_steps", "native_done") if receipt.get(key) is not None}
+    if receipt.get("stop_detail"):
+        result["stop_detail"] = _clip(receipt["stop_detail"], 180)
+    if request.get("sub_task"):
+        result["sub_task"] = _clip(request["sub_task"], 100)
+    elif request.get("instruction"):
+        result["instruction"] = _clip(request["instruction"], 100)
+    if isinstance(receipt.get("passive_arm_lock"), dict):
+        lock = receipt["passive_arm_lock"]
+        result["passive_arm_lock"] = {k: _round(lock[k], 4) for k in
+                                      ("locked_arms", "clamped_rows", "max_suppressed_pos_delta_m") if k in lock}
+    mc = receipt.get("atom_mc")
+    if isinstance(mc, dict):
+        result["atom_mc"] = {k: _round(mc[k], 4) for k in (
+            "min_probability", "q_l2_first", "q_l2_min", "q_l2_last",
+            "calibrated_first", "calibrated_min", "calibrated_last", "risk_factors") if mc.get(k) is not None}
+    monitor = receipt.get("monitor")
+    if isinstance(monitor, dict) and isinstance(monitor.get("last"), dict):
+        result["monitor_last"] = {k: monitor["last"].get(k) for k in ("policy_steps", "verdict", "confidence")
+                                  if monitor["last"].get(k) is not None}
+    if isinstance(receipt.get("kinematic_health"), dict):
+        kh = receipt["kinematic_health"]
+        result["kinematic_health"] = {k: kh.get(k) for k in ("warnings", "stalled_chunks", "aperture_slip_detected")
+                                      if kh.get(k)}
+    budget = _budget(value) or _budget(receipt)
+    if budget:
+        result["budget"] = budget
+    return result
+
+
 SUMMARIES = {"robot_action": _summary_robot_action, "program_run": _summary_program_run,
              "geometry_query": _summary_geometry_query, "robot_observe": _summary_observation_tool,
-             "history_view_observation": _summary_observation_tool, "robot_wait": _summary_robot_wait}
+             "history_view_observation": _summary_observation_tool, "robot_wait": _summary_robot_wait,
+             "robot_policy_delegate": _summary_robot_policy_delegate}
 
 
 def summarize_text(tool, text, arguments=None):

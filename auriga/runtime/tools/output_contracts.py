@@ -100,8 +100,8 @@ ACTION = _object('Original action evidence; the receipt is the execution authori
 
 DELEGATION_RECEIPT = _object('Whole-subtask policy delegation receipt. It reports execution facts only, never task success.', dict(
     delegation_id=_value(S, 'Delegation id; reuse with identical input rereads this receipt.'),
-    status=_value(S, 'finished (policy ran until its budget, the episode ended, the camera supervisor judged the subtask done or took over, or the last motion of a motion list ended with a gripper closing or opening), stopped (safety stop or cancellation), failed (policy error/timeout or a chunk that was rejected or failed), rejected (nothing executed) or unknown (a chunk execution is unconfirmed).'),
-    stop_reason=_value(S, 'max_policy_steps, monitor_done (the supervisor judged the subtask done; not proof of success), monitor_takeover (the supervisor judged progress not as expected), motions_done (the gripper of the last motion of the motion list of the call closed or opened, or its last item, a hold, elapsed),episode_ended, native_budget_exhausted, policy_error, policy_timeout, policy_input_unavailable, safety_stop, cancelled, chunk_rejected, chunk_failed, chunk_stopped or chunk_unknown.'),
+    status=_value(S, 'finished (policy ran until its budget, the episode ended, the camera supervisor judged the subtask done or took over, or the last motion of a motion list ended with a gripper closing or opening), stopped (safety stop, cancellation, or mid-call atom_low_confidence), failed (policy error/timeout or a chunk that was rejected or failed), rejected (nothing executed, including pre-execution atom_low_confidence) or unknown (a chunk execution is unconfirmed).'),
+    stop_reason=_value(S, 'max_policy_steps, monitor_done (the supervisor judged the subtask done; not proof of success), monitor_takeover (the supervisor judged progress not as expected), motions_done (the gripper of the last motion of the motion list of the call closed or opened, or its last item, a hold, elapsed), atom_low_confidence (MCJudge calibrated confidence below threshold; status=rejected with 0 steps used if before chunk 0, else status=stopped), episode_ended, native_budget_exhausted, policy_error, policy_timeout, policy_input_unavailable, safety_stop, cancelled, chunk_rejected, chunk_failed, chunk_stopped or chunk_unknown.'),
     stop_detail=_value([S, NULL], 'Owner reason behind stop_reason; null when none.'),
     policy_steps_used=_value([I, NULL], 'Official native steps executed by the policy in this delegation; null when a chunk count is unknown.'),
     max_policy_steps=_value(I, 'Native-step budget of this delegation.'),
@@ -114,6 +114,9 @@ DELEGATION_RECEIPT = _object('Whole-subtask policy delegation receipt. It report
     final_observation_id=_value([S, NULL], 'Observation after the last chunk; null when none was captured.'),
     ik_failed_steps=_value(O, 'Per-arm native steps whose native IK failed (that arm kept its previous joint target).'),
     last_policy_action=_value([O, NULL], 'Last executed policy row per arm: commanded position_m, quaternion_wxyz (env_origin) and gripper opening command; null when nothing executed.'),
+    passive_arm_lock=_value(O, 'Optional passive-arm kinematic lock summary: locked_arms, clamped_rows, max_suppressed_pos_delta_m (m), max_suppressed_gripper_delta (normalized 0..1).'),
+    atom_mc=_value(O, 'Optional MCJudge confidence telemetry: min_probability, prompt, inferences, q_l2_first/min/last, and when calibrated: calibrated_first/min/last, calibration, remaining_steps_mode, risk_factors, suggested_preconditioning.'),
+    kinematic_health=_value(O, 'Optional online kinematic health telemetry across executed chunks: stalled_chunks, oscillatory_chunks, ik_stress_chunks, aperture_slip_detected, warnings, monitor_skipped_chunks.'),
     action_budget=ACTION_BUDGET), required=['delegation_id', 'status', 'stop_reason'])
 
 DELEGATION = _object('robot_policy_delegate result; the receipt is the execution authority.', dict(

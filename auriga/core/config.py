@@ -130,6 +130,7 @@ class FeaturesConfig(Section):
     depth_skills: bool = False
     depth_auto_feedback: bool = False
     depth_event_payload: bool = False
+    task_plan_required: bool = True
     actor_payload_profile: str = option('lean_v1', choices=('full_v1', 'compact_v1', 'lean_v1', 'lean_v2'))
     tool_catalog_profile: str = option('full_v1', choices=('full_v1', 'layered_v1'))
     default_task_notes: bool = True
@@ -841,6 +842,52 @@ class WallOssConfig(Section):
     # inference only); later inferences are scored and recorded but always executed. None: every inference.
     # Requires atom_mc_min_probability.
     atom_mc_gate_inferences: int | None = option(minimum=1)
+    # Unified Atom Synergy v3 contract (atom_l1_v1 + gripper): supports single- or multi-motion lists (up to 6
+    # next_motions, min_motions=1, hold_steps=0, post_close_steps=24, physical_close_check=false), scoped recovery
+    # without episode-wide bans, and explicit bi-modal ToolSpec controls (delegation_mode, lock_passive_arm,
+    # supervision_mode). Omitted from snapshots at default (OMITTED_DEFAULT_FIELDS).
+    atom_synergy: bool = False
+    # Kinematic passive-arm lock in ee_chunk_motion.py: when a motion contract specifies one active arm and one idle
+    # ("Keep still") arm, clamp the idle arm's target pose and gripper to its measured motion-start state and report
+    # suppressed drift transparently in the receipt. Omitted at default.
+    atom_lock_passive_arm: bool = False
+    # Invalidate Atom's long-term episodic keyframe memory after any manual System 2 physical action (robot_action /
+    # robot_wait / program_run action that advances native steps), preventing stale scene keyframes from stalling
+    # subsequent delegations. Omitted at default.
+    atom_invalidate_memory_on_manual_action: bool = False
+    # How mc_remaining_steps is computed for MCJudge: 'native' sends the full episode remaining native budget (legacy);
+    # 'call_budget_capped' sends min(call_remaining, native_remaining, atom_mc_remaining_steps_cap) so MCJudge stays
+    # within its in-distribution training horizon. Omitted at default.
+    atom_mc_remaining_steps_mode: str = option('native', choices=('native', 'call_budget_capped'))
+    atom_mc_remaining_steps_cap: int = option(500, minimum=1, maximum=20000)
+    # Post-hoc Platt/temperature calibration applied to MCJudge raw q_l2 before gating:
+    # p_cal = sigmoid((logit(q_l2) + atom_mc_calibration_bias) / atom_mc_calibration_temperature).
+    # Defaults (T=1.0, b=0.0) are the identity map. Omitted at default.
+    atom_mc_calibration_temperature: float = option(1.0, minimum=0.05, maximum=20.0)
+    atom_mc_calibration_bias: float = option(0.0, minimum=-20.0, maximum=20.0)
+    # Optional soft-warning confidence band [atom_mc_min_probability, atom_mc_soft_warn_probability): delegations in
+    # this band are admitted with shortened replan horizon and mandatory visual check rather than hard-rejected.
+    atom_mc_soft_warn_probability: float | None = option(None, minimum=0.0, maximum=1.0)
+    # Confidence/IK-modulated dynamic replan minimum steps (None disables; when set <= replan_steps, shrinks chunk
+    # execution horizon under low calibrated confidence or elevated chunk IK failures). Omitted at default.
+    atom_dynamic_replan_min_steps: int | None = option(None, minimum=4, maximum=48)
+    # Enable online zero-cost kinematic health telemetry and stall/IK/aperture-slip early escalation signals.
+    atom_kinematic_stall_guard: bool = False
+    # Defer first non-collision supervisor takeover check until at least this many policy steps have executed in the
+    # call (0 = legacy immediate check; e.g. 48 eliminates hair-trigger step-24 aborts). Omitted at default.
+    monitor_min_takeover_steps: int = option(0, minimum=0, maximum=500)
+    # Confidence-adaptive fast-path supervision: skip redundant mid-flight VLM checks during healthy high-confidence
+    # progress (bounded by monitor_max_skip_chunks), immediately triggering VLM on any kinematic hazard or terminal
+    # verification. Omitted at default.
+    monitor_adaptive: bool = False
+    monitor_max_skip_chunks: int = option(3, minimum=1, maximum=16)
+    # Physical goal-state verification prompt for progress_monitor: accept valid interchangeable target objects/arms
+    # and require verified physical seating/upright stability before returning verdict='done'. Omitted at default.
+    monitor_goal_aware: bool = False
+    # Optional reasoning_effort passed to /chat/completions supervisor calls (None omits field; 'low' speeds up VLM).
+    monitor_reasoning_effort: str | None = option(None, choices=('minimal', 'low', 'medium', 'high'))
+    # max_tokens passed to /chat/completions supervisor calls (default 400 matches legacy progress_monitor.py).
+    monitor_max_tokens: int = option(400, minimum=64, maximum=2000)
 
 
 @dataclass(frozen=True)
@@ -859,6 +906,10 @@ class ImagesConfig(Section):
     trim_oversized_requests: bool = True
     # Same trim when inline images exceed this count (provider limit is 64); 0 disables.
     trim_max_inline_images: int = option(60, minimum=0, maximum=1000)
+    # Model proxy trim strategy: 'window' preserves legacy sliding middle-window trim;
+    # 'anchor_preserving' pins the initial anchor and advances watermark monotonically in coarse chunks to avoid
+    # repeated KV-cache prefix invalidation. Omitted from snapshots at default.
+    trim_mode: str = option('window', choices=('window', 'anchor_preserving'))
 
 
 @dataclass(frozen=True)
@@ -1541,7 +1592,25 @@ OMITTED_DEFAULT_SECTIONS = {'robocasa': (RoboCasaConfig, None), 'robocoliseum': 
 # snapshots keep the keys of a checkout without it (RoboDojo and RoboCasa: a74e905). default_document() restores the
 # defaults.
 OMITTED_DEFAULT_FIELDS = {('model', 'route_failover'): None, ('wall_oss', 'atom_mc_min_probability'): None,
-                          ('wall_oss', 'atom_mc_prompt'): None, ('wall_oss', 'atom_mc_gate_inferences'): None}
+                          ('wall_oss', 'atom_mc_prompt'): None, ('wall_oss', 'atom_mc_gate_inferences'): None,
+                          ('features', 'task_plan_required'): None,
+                          ('images', 'trim_mode'): None,
+                          ('wall_oss', 'atom_synergy'): None,
+                          ('wall_oss', 'atom_lock_passive_arm'): None,
+                          ('wall_oss', 'atom_invalidate_memory_on_manual_action'): None,
+                          ('wall_oss', 'atom_mc_remaining_steps_mode'): None,
+                          ('wall_oss', 'atom_mc_remaining_steps_cap'): None,
+                          ('wall_oss', 'atom_mc_calibration_temperature'): None,
+                          ('wall_oss', 'atom_mc_calibration_bias'): None,
+                          ('wall_oss', 'atom_mc_soft_warn_probability'): None,
+                          ('wall_oss', 'atom_dynamic_replan_min_steps'): None,
+                          ('wall_oss', 'atom_kinematic_stall_guard'): None,
+                          ('wall_oss', 'monitor_min_takeover_steps'): None,
+                          ('wall_oss', 'monitor_adaptive'): None,
+                          ('wall_oss', 'monitor_max_skip_chunks'): None,
+                          ('wall_oss', 'monitor_goal_aware'): None,
+                          ('wall_oss', 'monitor_reasoning_effort'): None,
+                          ('wall_oss', 'monitor_max_tokens'): None}
 # What a RoboColiseum policy-config.json keeps at its defaults too (Config.to_dict(keep=...); written by
 # apps/robocoliseum/runner.py and apps/robocoliseum_hosted/episode.py): the gateway's Config.load layers
 # configs/auriga.json and configs/auriga.local.json under that file, so writing these out keeps a host file's storage
@@ -1691,6 +1760,24 @@ class Config(Section):
                 and self.wall_oss.atom_l1_use != 'every'):
             # The same condition as cortex/context/delegation_gate.atom_l1_whole_step.
             raise ConfigError('wall_oss_atom_l1_whole_step_narrow_own_requires_atom_l1_whole_step')
+        if self.wall_oss.atom_synergy and (self.wall_oss.adapter != 'atom' or self.wall_oss.gate != 'atom_l1_v1'
+                                           or self.wall_oss.atom_level_updates != 'gripper'):
+            raise ConfigError('wall_oss_atom_synergy_requires_adapter_atom_gate_atom_l1_v1_and_gripper_updates')
+        if self.wall_oss.atom_lock_passive_arm and self.wall_oss.adapter != 'atom':
+            raise ConfigError('wall_oss_atom_lock_passive_arm_requires_adapter_atom')
+        if self.wall_oss.atom_invalidate_memory_on_manual_action and self.wall_oss.adapter != 'atom':
+            raise ConfigError('wall_oss_atom_invalidate_memory_requires_adapter_atom')
+        if self.wall_oss.atom_mc_soft_warn_probability is not None:
+            if self.wall_oss.atom_mc_min_probability is None:
+                raise ConfigError('atom_mc_soft_warn_probability_requires_atom_mc_min_probability')
+            if self.wall_oss.atom_mc_soft_warn_probability < self.wall_oss.atom_mc_min_probability:
+                raise ConfigError('atom_mc_soft_warn_probability_below_min_probability')
+        effective_replan = (self.wall_oss.replan_steps if self.wall_oss.replan_steps is not None
+                            else (24 if self.wall_oss.adapter == 'atom' and self.wall_oss.gate == 'atom_l1_v1'
+                                  and self.wall_oss.atom_level_updates == 'gripper' else 16))
+        if (self.wall_oss.atom_dynamic_replan_min_steps is not None
+                and self.wall_oss.atom_dynamic_replan_min_steps > effective_replan):
+            raise ConfigError('wall_oss_atom_dynamic_replan_min_steps_exceeds_replan_steps')
         if self.wall_oss.atom_long_term_max is not None and self.wall_oss.adapter != 'atom':
             raise ConfigError('wall_oss_atom_long_term_max_requires_adapter_atom')
         if self.wall_oss.adapter != 'atom' and (self.wall_oss.gate in ('atom_levels_v1', 'atom_l3l2_v1', 'atom_l1_v1')

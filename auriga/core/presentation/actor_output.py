@@ -126,7 +126,7 @@ COMPACT_DROPPED_TEXT_KEYS = frozenset({
     "interpretation", "limitations", "synchronization", "calibration_consistency",
     "geometry_source", "base_source", "finger_geometry", "omission_meaning",
     "assessment_role", "image_scope", "unexecuted_scope", "detail_access"})
-COMPACT_KEPT_REFS = frozenset({"trajectory_ref", "trajectory_feedback_ref", "resource_ref"})
+COMPACT_KEPT_REFS = frozenset({"trajectory_ref", "trajectory_feedback_ref", "resource_ref", "collision_model_witnesses_ref"})
 COMPACT_FLOAT_DIGITS = 4
 
 
@@ -210,7 +210,7 @@ class ActorOutput:
     def present(self, response, *, projection="data", tool=None, exact=False):
         if isinstance(response, ToolResponse):
             content, errors = [], []
-            display = (partial(lean_v2_display, tool=tool)
+            display = (partial(lean_v2_display, tool=tool, store=self.store)
                        if self.payload_profile == "lean_v2" and not exact else None)
             compact = self.compact and tool is not None
             for index, item in enumerate(response.content):

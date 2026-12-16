@@ -36,6 +36,10 @@ from ...cortex.context.delegation_gate import (atom_l1_monitor_every_chunks, ato
 from . import atom_levels
 from .gripper_events import SIDES, GripperTracker, verify_physical_close
 from ...robot.model.arx_contract import EE_CHUNK_POSE_CONVENTION, FRAME_ID
+from ...robot.motion.ee_chunk_motion import clamp_passive_arms
+from .confidence_signals import (assess_chunk_health, build_rejection_diagnostics, calibrate_probability,
+                                 compute_mc_remaining_steps, extract_handoff_state, select_replan_steps,
+                                 should_run_adaptive_monitor)
 from .progress_monitor import GptProgressMonitor, SEQUENCE_HISTORY
 from .policy_capture import capture_path, capture_summary, discard_policy_capture, keep_final_head
 
@@ -43,7 +47,7 @@ from .policy_capture import capture_path, capture_summary, discard_policy_captur
 MONITOR_STOP_REASONS = ("monitor_done", "monitor_takeover")
 # wall_oss.atom_level_updates = gripper: the last motion of the call's motion list ended with a gripper event.
 MOTIONS_DONE = "motions_done"
-FINISHED_STOP_REASONS = ("max_policy_steps", "episode_ended", "native_budget_exhausted", "atom_low_confidence", MOTIONS_DONE,
+FINISHED_STOP_REASONS = ("max_policy_steps", "episode_ended", "native_budget_exhausted", MOTIONS_DONE,
                          *MONITOR_STOP_REASONS)
 CAMERA_IDS = ("cam_head", "cam_left_wrist", "cam_right_wrist")
 
@@ -104,8 +108,13 @@ def _request(args, settings, native_remaining=None):
     if not listed and any(args.get(name) is not None for name in atom_levels.END_FIELDS):
         raise ValueError("arm_ends_on_unavailable_at_this_setting: give the arm motions only")
     # wall_oss.atom_level_updates = gripper: n motion items get n times the single-motion budget (same share rule).
-    following = (atom_levels.normalize_next_motions(args.get("next_motions"), holds=_holds(settings)) if listed
-                 else [])
+    synergy = bool(getattr(settings, "atom_synergy", False))
+    max_next = atom_levels.MAX_NEXT_MOTIONS_SYNERGY if synergy else atom_levels.MAX_NEXT_MOTIONS
+    following = (atom_levels.normalize_next_motions(args.get("next_motions"), holds=_holds(settings), max_items=max_next)
+                 if listed else [])
+    synergy_fields = ("delegation_mode", "lock_passive_arm", "supervision_mode", "min_confidence")
+    if not synergy and any(args.get(name) is not None for name in synergy_fields):
+        raise ValueError("synergy_fields_unavailable_at_this_setting")
     motions = 1 + len(following)
     fixed = call_budget(settings, native_remaining, motions) if listed else call_budget(settings, native_remaining)
     # At a supervised gate the run fixes the budget from the remaining native budget; a supplied value is ignored.
@@ -153,6 +162,24 @@ def _request(args, settings, native_remaining=None):
                 if error is not None:
                     raise ValueError(error)
             request["next_motions"] = following
+        if synergy:
+            if args.get("delegation_mode") is not None:
+                if args["delegation_mode"] not in atom_delegation_gate.DELEGATION_MODES:
+                    raise ValueError("invalid_delegation_mode: expected whole_step or coarse_handoff")
+                request["delegation_mode"] = args["delegation_mode"]
+            if args.get("lock_passive_arm") is not None:
+                if type(args["lock_passive_arm"]) is not bool:
+                    raise ValueError("invalid_lock_passive_arm: expected a boolean")
+                request["lock_passive_arm"] = args["lock_passive_arm"]
+            if args.get("supervision_mode") is not None:
+                if args["supervision_mode"] not in atom_delegation_gate.SUPERVISION_MODES:
+                    raise ValueError("invalid_supervision_mode: expected adaptive, every_chunk or terminal_only")
+                request["supervision_mode"] = args["supervision_mode"]
+            if args.get("min_confidence") is not None:
+                val = args["min_confidence"]
+                if isinstance(val, bool) or not isinstance(val, (int, float)) or not 0.0 <= float(val) <= 1.0:
+                    raise ValueError("invalid_min_confidence: expected a number in [0.0, 1.0]")
+                request["min_confidence"] = float(val)
     elif any(args.get(name) is not None for name in atom_levels.FIELDS) or args.get("omit_global_task") is not None:
         raise ValueError("task_level_fields_unavailable_at_this_gate")
     return request
@@ -232,9 +259,11 @@ def run_delegation(harness, args, correlation):
                 wired["omit_global_task"] = call_omit_global_task
             if _motion_list(settings):
                 # The motion list: the first motion (the arm fields) and the following items, scrubbed like them.
+                max_next = (atom_levels.MAX_NEXT_MOTIONS_SYNERGY if getattr(settings, "atom_synergy", False)
+                            else atom_levels.MAX_NEXT_MOTIONS)
                 following = atom_levels.normalize_next_motions(request.get("next_motions"),
                                                                harness.actor_presentation.present_text,
-                                                               holds=_holds(settings))
+                                                               holds=_holds(settings), max_items=max_next)
                 motions = [wired["atom"]] + [atom_levels.item_atom(item) for item in following]
                 # Declared end event per arm and motion ({left, right}: close / open / none).
                 ends = [atom_levels.item_ends(request)] + [atom_levels.item_ends(item) for item in following]
@@ -410,11 +439,68 @@ def _update_episode_summary(store, gate, call):
     store.set_state("runtime", "policy_delegation", summary)
 
 
-def episode_key(harness):
+def episode_key(harness, settings=None):
     """One RoboDojo episode of this run (a reset renews episode_id / env_generation): wall_oss.atom_memory = episode
-    continues one Atom episode across the delegations that share this key."""
+    continues one Atom episode across the delegations that share this key. When
+    ``wall_oss.atom_invalidate_memory_on_manual_action`` is enabled, a manual System 2 physical action increments
+    ``harness.manual_action_epoch`` and starts a clean keyframe epoch."""
     identity = getattr(harness, "identity", None) or {}
-    return "/".join(str(identity.get(key)) for key in ("run_id", "episode_id", "env_generation"))
+    key = "/".join(str(identity.get(item)) for item in ("run_id", "episode_id", "env_generation"))
+    if settings is not None and getattr(settings, "atom_invalidate_memory_on_manual_action", False):
+        epoch = getattr(harness, "manual_action_epoch", 0)
+        if type(epoch) is int and epoch > 0:
+            key = f"{key}-m{epoch}"
+    return key
+
+
+def _capture_lock_targets(pending, harness):
+    """Extract per-arm native EE pose (xyz_qwxyz) & gripper opening for passive-arm kinematic lock.
+
+    Prefers exact native ``state_{side}_ee_pose`` / ``state_{side}_ee_joint_state`` from the latest
+    policy capture npz (zero frame mismatch); falls back to ``robot_state`` when unavailable.
+    """
+    targets = {}
+    if pending:
+        try:
+            import numpy as np
+            path = capture_path(pending[-1])
+            with np.load(path) as data:
+                for side in SIDES:
+                    pose_key = f"state_{side}_ee_pose"
+                    grip_key = f"state_{side}_ee_joint_state"
+                    if pose_key in data and grip_key in data:
+                        pose = [float(v) for v in np.asarray(data[pose_key], dtype=float).reshape(-1)]
+                        grip = [float(v) for v in np.asarray(data[grip_key], dtype=float).reshape(-1)]
+                        if len(pose) == 7 and len(grip) == 1:
+                            targets[side] = dict(ee_pose=pose, ee_joint_state=grip)
+        except Exception:
+            targets = {}
+    if len(targets) < 2:
+        robot_state = _latest_robot_state(harness) or {}
+        arms = robot_state.get("arms") or {}
+        for side in SIDES:
+            if side in targets:
+                continue
+            arm = arms.get(side) or {}
+            ee = arm.get("ee_pose") or {}
+            pos = ee.get("position_m")
+            qxyzw = ee.get("quaternion_xyzw")
+            if isinstance(pos, list) and len(pos) == 3 and isinstance(qxyzw, list) and len(qxyzw) == 4:
+                pose = [float(pos[0]), float(pos[1]), float(pos[2]),
+                        float(qxyzw[3]), float(qxyzw[0]), float(qxyzw[1]), float(qxyzw[2])]
+                grip_dict = arm.get("gripper") or {}
+                g_val = None
+                for k in ("opening_normalized", "goal_normalized", "command_normalized"):
+                    if isinstance(grip_dict.get(k), (int, float)) and not isinstance(grip_dict.get(k), bool):
+                        g_val = float(grip_dict[k])
+                        break
+                if g_val is None:
+                    g_pos = grip_dict.get("position_m")
+                    if isinstance(g_pos, list) and g_pos:
+                        g_val = min(1.0, max(0.0, (sum(float(v) for v in g_pos) / len(g_pos)) / 0.044))
+                if g_val is not None:
+                    targets[side] = dict(ee_pose=pose, ee_joint_state=[g_val])
+    return targets
 
 
 def _latest_robot_state(harness):
@@ -448,7 +534,8 @@ def _mc_gated(settings, index):
     return gate is None or index < gate
 
 
-def _mc_record(index, prediction, current, settings, tracker, motion_index, atom_updates):
+def _mc_record(index, prediction, current, settings, tracker, motion_index, atom_updates, *,
+               calibrated_p=None, remaining_steps=None, calibrated_mode=False):
     """Receipt record of one scored Atom inference (wall_oss.atom_mc_min_probability set): its q_l2, whether the scored
     prompt carried the Global Task (L3), whether it carried an Atom Task (L1) and the 1-based position of that L1 in the
     call: the motion-list item (atom_level_updates = gripper), 1 + supervisor replacements so far (supervisor), 1 for a
@@ -473,9 +560,15 @@ def _mc_record(index, prediction, current, settings, tracker, motion_index, atom
     else:
         l1_motion = 1
     q = prediction["q_l2"]
-    return dict(index=index, q_l2=q, below_threshold=q < settings.atom_mc_min_probability and _mc_gated(settings, index),
-                l3_sent=l3_sent,
-                l1_sent=l1_sent, l1_motion=l1_motion, sim_frame=prediction.get("sim_frame"))
+    score = calibrated_p if calibrated_p is not None else q
+    record = dict(index=index, q_l2=q,
+                  below_threshold=score < settings.atom_mc_min_probability and _mc_gated(settings, index),
+                  l3_sent=l3_sent, l1_sent=l1_sent, l1_motion=l1_motion, sim_frame=prediction.get("sim_frame"))
+    if calibrated_mode:
+        record["calibrated_confidence"] = round(float(score), 6)
+        if remaining_steps is not None:
+            record["remaining_steps"] = remaining_steps
+    return record
 
 
 def _closed_loop(harness, policy, settings, public, task_id, correlation, task_instruction=None, atom=False, wired=None,
@@ -564,13 +657,53 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
     # wall_oss.atom_mc_min_probability set (atom adapter): one record per inference of this call, in inference order,
     # listed in the receipt as atom_mc (unset: no record, no receipt field).
     mc_log = [] if atom and getattr(settings, "atom_mc_min_probability", None) is not None else None
+    lock_passive_opt = public.get("lock_passive_arm")
+    lock_passive = (bool(lock_passive_opt) if lock_passive_opt is not None
+                    else bool(getattr(settings, "atom_lock_passive_arm", False)))
+    motion_lock_targets = {}
+    passive_lock_summary = None
+    cal_temp = float(getattr(settings, "atom_mc_calibration_temperature", 1.0))
+    cal_bias = float(getattr(settings, "atom_mc_calibration_bias", 0.0))
+    mc_rem_mode = getattr(settings, "atom_mc_remaining_steps_mode", "native")
+    mc_rem_cap = int(getattr(settings, "atom_mc_remaining_steps_cap", 500))
+    calibrated_mode = (cal_temp != 1.0 or cal_bias != 0.0 or mc_rem_mode != "native"
+                       or bool(getattr(settings, "atom_synergy", False)))
+    kinematic_enabled = bool(getattr(settings, "atom_kinematic_stall_guard", False)
+                             or getattr(settings, "monitor_adaptive", False))
+    min_takeover_steps = int(getattr(settings, "monitor_min_takeover_steps", 0))
+    supervision_mode_opt = public.get("supervision_mode")
+    use_adaptive_supervision = bool(getattr(settings, "monitor_adaptive", False)
+                                    or min_takeover_steps > 0
+                                    or supervision_mode_opt is not None)
+    supervision_mode = supervision_mode_opt or ("adaptive" if getattr(settings, "monitor_adaptive", False)
+                                                else "every_chunk")
+    max_skip_chunks = int(getattr(settings, "monitor_max_skip_chunks", 3))
+    last_calibrated_p = None
+    prev_calibrated_p = None
+    first_raw_q = None
+    last_raw_q = None
+    prev_end_vel = None
+    last_chunk_vel_flip = False
+    last_chunk_ik_failed = 0
+    last_chunk_max_consec_ik = 0
+    stalled_chunks = 0
+    vel_flip_chunks = 0
+    low_straight_chunks = 0
+    ik_stress_chunks = 0
+    aperture_slip_any = False
+    empty_close_any = False
+    max_p_hazard = 0.0
+    kinematic_warnings = []
+    monitor_skipped_chunks = 0
+    last_rejection_diag = None
+    call_min_confidence = public.get("min_confidence")
     try:
         try:
             if memory == "delegation":
                 policy.reset(task_id=task_id, context_key=("d" + digest(delegation_id)[:24]))
             else:
                 policy.reset(task_id=task_id, context_key=("d" + digest(delegation_id)[:24]), memory=memory,
-                             episode_key=episode_key(harness))
+                             episode_key=episode_key(harness, settings))
         except Exception as error:
             stop = _stop_from_bridge(error)
         if stop is None:
@@ -606,6 +739,8 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
                 if ring is not None:
                     ring.clear()
                 pending.append(obs_capture)
+                if lock_passive:
+                    motion_lock_targets = _capture_lock_targets(pending, harness)
             except Exception as error:
                 stop = ("policy_input_unavailable", str(error)[:500])
         while stop is None:
@@ -626,14 +761,19 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
             if harness.latest is None:
                 stop = ("policy_input_unavailable", "current_observation_unavailable")
                 break
+            mc_rem_sent = None
             try:
                 paths = [capture_path(item) for item in pending]
                 threshold = settings.atom_mc_min_probability if atom else None
+                eff_threshold = (call_min_confidence if (threshold is not None and call_min_confidence is not None)
+                                 else threshold)
                 mc = {}
                 if threshold is not None:
                     if type(native_remaining) is not int or native_remaining <= 0:
                         raise ValueError("atom_mc_requires_known_remaining_native_steps")
-                    mc["mc_remaining_steps"] = native_remaining
+                    mc_rem_sent = compute_mc_remaining_steps(remaining, native_remaining,
+                                                             mode=mc_rem_mode, cap=mc_rem_cap)
+                    mc["mc_remaining_steps"] = mc_rem_sent
                     if getattr(settings, "atom_mc_prompt", "l2_only") == "as_sent":
                         mc["mc_prompt"] = "as_sent"
                 if current is not None:
@@ -657,15 +797,46 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
             prediction_ref = harness.store.put_artifact(canonical(dict(delegation_id=delegation_id,
                 inference_index=index, policy=policy_identity(settings), instruction=public["instruction"],
                 prediction=prediction)).encode(), "policy_prediction", "application/json", "observer")
+            p_cal = None
+            if threshold is not None:
+                if first_raw_q is None:
+                    first_raw_q = float(q)
+                last_raw_q = float(q)
+                p_cal = calibrate_probability(q, temperature=cal_temp, logit_bias=cal_bias)
+                prev_calibrated_p = last_calibrated_p
+                last_calibrated_p = p_cal
             if mc_log is not None:
-                mc_log.append(_mc_record(index, prediction, current, settings, tracker, motion_index, atom_updates))
-            if threshold is not None and q < threshold and _mc_gated(settings, index):
+                rec = _mc_record(index, prediction, current, settings, tracker, motion_index, atom_updates,
+                                 calibrated_p=p_cal, remaining_steps=mc_rem_sent,
+                                 calibrated_mode=calibrated_mode)
+                if eff_threshold is not None and eff_threshold != threshold:
+                    rec["below_threshold"] = (p_cal if p_cal is not None else q) < eff_threshold and _mc_gated(settings, index)
+                mc_log.append(rec)
+            if eff_threshold is not None and p_cal < eff_threshold and _mc_gated(settings, index):
                 inferences.append(dict(index=index, sim_frame=prediction.get("sim_frame"),
-                                       chunk_length=prediction.get("chunk_length"), q_l2=q, executed_rows=0))
+                                       chunk_length=prediction.get("chunk_length"), q_l2=q,
+                                       **({"calibrated_confidence": round(p_cal, 6)} if calibrated_mode else {}),
+                                       executed_rows=0))
                 final_observation = harness.latest["observation_id"]
-                stop = ("atom_low_confidence", f"Atom L2 probability {q} below {threshold}")
+                if calibrated_mode:
+                    last_rejection_diag = build_rejection_diagnostics(
+                        q, p_cal, eff_threshold, temperature=cal_temp, logit_bias=cal_bias,
+                        remaining_steps=mc_rem_sent, remaining_steps_mode=mc_rem_mode)
+                    detail_msg = (f"Atom calibrated confidence {round(p_cal, 4)} (raw q_l2={round(float(q), 4)}) "
+                                  f"below {eff_threshold}")
+                else:
+                    detail_msg = f"Atom L2 probability {q} below {eff_threshold}"
+                stop = ("atom_low_confidence", detail_msg)
                 break
-            limit = min(replan, remaining)
+            limit = select_replan_steps(
+                replan, remaining,
+                dynamic_min_steps=getattr(settings, "atom_dynamic_replan_min_steps", None),
+                calibrated_p=last_calibrated_p,
+                soft_warn_p=getattr(settings, "atom_mc_soft_warn_probability", None),
+                last_chunk_ik_failed=last_chunk_ik_failed,
+                max_consecutive_ik=last_chunk_max_consec_ik,
+                last_chunk_vel_flip=last_chunk_vel_flip,
+            )
             if post_close is not None:
                 # Exactly the requested steps: the last chunk is cut to what is left (e.g. 24 = 16 + 8).
                 limit = min(limit, post_close["requested"] - (steps - post_close["start_policy_step"]))
@@ -686,6 +857,38 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
                     cut = min(event["settled_row"] + 1, len(rows))
                     rows = rows[:cut]
                     event = dict(event, motion=motion_index + 1)
+            locked_arms_chunk = []
+            locked_targets_chunk = {}
+            chunk_lock_stats = None
+            if lock_passive and current is not None and isinstance(current.get("atom"), dict):
+                atom_arms = current["atom"]
+                active_list = [s for s in SIDES if atom_arms.get(s) is not None]
+                idle_list = [s for s in SIDES if atom_arms.get(s) is None]
+                if len(active_list) == 1 and len(idle_list) == 1 and idle_list[0] in motion_lock_targets:
+                    locked_arms_chunk = list(idle_list)
+                    locked_targets_chunk = {idle_list[0]: motion_lock_targets[idle_list[0]]}
+                    rows, chunk_lock_stats = clamp_passive_arms(rows, locked_arms_chunk, locked_targets_chunk)
+                    if chunk_lock_stats is not None:
+                        if passive_lock_summary is None:
+                            passive_lock_summary = dict(
+                                locked_arms=list(chunk_lock_stats["locked_arms"]),
+                                clamped_rows=chunk_lock_stats["clamped_rows"],
+                                max_suppressed_pos_delta_m=chunk_lock_stats["max_suppressed_pos_delta_m"],
+                                max_suppressed_gripper_delta=chunk_lock_stats["max_suppressed_gripper_delta"],
+                            )
+                        else:
+                            for s in chunk_lock_stats["locked_arms"]:
+                                if s not in passive_lock_summary["locked_arms"]:
+                                    passive_lock_summary["locked_arms"].append(s)
+                            passive_lock_summary["clamped_rows"] += chunk_lock_stats["clamped_rows"]
+                            passive_lock_summary["max_suppressed_pos_delta_m"] = max(
+                                passive_lock_summary["max_suppressed_pos_delta_m"],
+                                chunk_lock_stats["max_suppressed_pos_delta_m"],
+                            )
+                            passive_lock_summary["max_suppressed_gripper_delta"] = max(
+                                passive_lock_summary["max_suppressed_gripper_delta"],
+                                chunk_lock_stats["max_suppressed_gripper_delta"],
+                            )
             inferences.append(dict(index=index, sim_frame=prediction.get("sim_frame"),
                 chunk_length=prediction.get("chunk_length"), executed_rows=len(rows),
                 inference_seconds=prediction.get("inference_seconds"),
@@ -694,12 +897,16 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
                                                     "long_term_max")
                    if key in prediction}, **({"gripper_event": event} if event is not None else {}),
                 **({"post_close": True} if post_close is not None else {}),
-                **({"q_l2": q} if threshold is not None else {})))
+                **({"q_l2": q} if threshold is not None else {}),
+                **({"passive_arm_lock": chunk_lock_stats} if chunk_lock_stats is not None else {})))
+            state_before_chunk = _latest_robot_state(harness) if kinematic_enabled else None
             action = dict(schema_version="0.1", **harness.identity, world_kind="observed", type="EEChunkAction",
                 action_id=f"{delegation_id}-chunk-{index:03d}",
                 based_on_observation_id=harness.latest["observation_id"], frame_id=FRAME_ID,
                 pose_convention=EE_CHUNK_POSE_CONVENTION, actions=rows, timeout_s=settings.chunk_timeout_s,
                 policy_capture=True, ik_failure_stop_steps=settings.ik_failure_stop_steps,
+                **({"locked_arms": locked_arms_chunk, "locked_arm_targets": locked_targets_chunk}
+                   if locked_arms_chunk else {}),
                 policy_provenance=dict(prediction_ref=prediction_ref, delegation_id=delegation_id,
                                        inference_index=index, executed_rows=len(rows), generator=policy_identity(settings)["policy"]))
             sink = []
@@ -713,9 +920,14 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
                 steps_known = False
             if executed and executed > 0:
                 last_row = rows[min(executed, len(rows)) - 1]
+            last_chunk_ik_failed = 0
+            last_chunk_max_consec_ik = 0
             for side, counts in (receipt.get("ee_chunk_ik") or {}).items():
                 if side in ik and type(counts.get("failed_steps")) is int:
                     ik[side] += counts["failed_steps"]
+                    last_chunk_ik_failed += counts["failed_steps"]
+                if type(counts.get("max_consecutive_failed_steps")) is int:
+                    last_chunk_max_consec_ik = max(last_chunk_max_consec_ik, counts["max_consecutive_failed_steps"])
             observer_chunks.append(dict(action_id=action["action_id"], status=receipt.get("status"),
                 reason=receipt.get("reason"), executed_native_steps=executed,
                 capture=[capture_summary(item) for item in sink]))
@@ -736,9 +948,52 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
                 break
             chunks_since_check += 1
             robot_state = None
-            if tracker is not None:
+            if tracker is not None or kinematic_enabled:
                 robot_state = _latest_robot_state(harness)
+            if tracker is not None:
                 tracker.record_aperture(steps, robot_state)
+            chunk_health = None
+            if kinematic_enabled:
+                active_for_health = (
+                    [s for s in SIDES if current["atom"].get(s) is not None]
+                    if current is not None and isinstance(current.get("atom"), dict)
+                    else list(SIDES)
+                )
+                chunk_health = assess_chunk_health(
+                    rows[:executed] if isinstance(executed, int) and executed > 0 else rows,
+                    active_for_health,
+                    chunk_ik=receipt.get("ee_chunk_ik"),
+                    robot_state_before=state_before_chunk,
+                    robot_state_after=robot_state,
+                    prev_q=prev_calibrated_p,
+                    curr_q=last_calibrated_p,
+                    q_raw=last_raw_q,
+                    q_start_raw=first_raw_q,
+                    prev_end_vel=prev_end_vel,
+                    ode_vel_cv=prediction.get("ode_vel_cv"),
+                )
+                prev_end_vel = chunk_health.get("end_velocities") or prev_end_vel
+                last_chunk_vel_flip = bool(chunk_health.get("inter_chunk_vel_reversal"))
+                flags = chunk_health.get("hazard_flags") or []
+                if "ee_stall_3cm" in flags:
+                    stalled_chunks += 1
+                else:
+                    stalled_chunks = 0
+                if "inter_chunk_vel_reversal" in flags:
+                    vel_flip_chunks += 1
+                if "low_straightness" in flags:
+                    low_straight_chunks += 1
+                if "ik_stress" in flags:
+                    ik_stress_chunks += 1
+                if chunk_health.get("aperture_slip_detected"):
+                    aperture_slip_any = True
+                if chunk_health.get("empty_close_detected"):
+                    empty_close_any = True
+                if isinstance(chunk_health.get("p_hazard"), (int, float)):
+                    max_p_hazard = max(max_p_hazard, float(chunk_health["p_hazard"]))
+                for flag in flags:
+                    if flag not in kinematic_warnings:
+                        kinematic_warnings.append(flag)
             if post_close is not None and steps - post_close["start_policy_step"] >= post_close["requested"]:
                 post_close["ended_by"] = "elapsed"
                 stop = post_close_stop
@@ -811,6 +1066,8 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
             elif event is not None:
                 motion_index += 1
                 start_motion()
+                if lock_passive:
+                    motion_lock_targets = _capture_lock_targets(pending, harness)
                 # arm / gripper / event_policy_step: the event that completed the motion; arm_events: every required one.
                 current = _atom_update(harness, public, current, None, steps, atom_updates, monitor, correlation,
                                        advance=dict(atom=motions[motion_index], motion=motion_index + 1, trigger="gripper_event",
@@ -827,7 +1084,28 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
                                                     **({"hold": True} if hold_start is not None else {})))
                 # The supervisor checks the new motion after its own cadence of chunks.
                 chunks_since_check = 0
-            if supervisor is not None and chunks_since_check >= every and steps < budget:
+                stalled_chunks = 0
+            run_supervisor = False
+            if supervisor is not None and steps < budget:
+                if use_adaptive_supervision:
+                    run_supervisor, sup_reason = should_run_adaptive_monitor(
+                        chunks_since_check=chunks_since_check,
+                        every=every,
+                        steps=steps,
+                        min_takeover_steps=min_takeover_steps,
+                        budget=budget,
+                        chunk_health=chunk_health,
+                        stalled_chunks=stalled_chunks,
+                        max_skip_chunks=max_skip_chunks,
+                        calibrated_p=last_calibrated_p,
+                        soft_warn_p=getattr(settings, "atom_mc_soft_warn_probability", None),
+                        supervision_mode=supervision_mode,
+                    )
+                    if not run_supervisor and chunks_since_check >= every and sup_reason == "healthy_fast_path_skip":
+                        monitor_skipped_chunks += 1
+                else:
+                    run_supervisor = chunks_since_check >= every
+            if run_supervisor:
                 chunks_since_check = 0
                 fired = _supervise(harness, supervisor, settings, public, steps, head_history, monitor, correlation,
                                    instruction=(atom_levels.supervisor_instruction(
@@ -848,11 +1126,14 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
                     # The supervisor judged the current motion done: start the next one instead of ending the call.
                     motion_index += 1
                     start_motion()
+                    if lock_passive:
+                        motion_lock_targets = _capture_lock_targets(pending, harness)
                     current = _atom_update(harness, public, current, None, steps, atom_updates, monitor, correlation,
                                            advance=dict(atom=motions[motion_index], motion=motion_index + 1, trigger="supervisor_done",
                                                         supervisor_reason=(monitor.get("last") or {}).get("reason"),
                                                         **({"hold": True} if hold_start is not None else {})))
                     fired = None
+                    stalled_chunks = 0
                 elif fired is not None:
                     stop = fired
                     break
@@ -885,7 +1166,8 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
     reason, detail = stop
     if status is None:
         status = ("finished" if reason in FINISHED_STOP_REASONS else
-                  "stopped" if reason in ("safety_stop", "cancelled", "chunk_stopped") else
+                  "stopped" if reason in ("safety_stop", "cancelled", "chunk_stopped")
+                               or (reason == "atom_low_confidence" and bool(chunk_ids)) else
                   "unknown" if reason == "chunk_unknown" else
                   "rejected" if not chunk_ids else "failed")
     receipt = dict(delegation_id=delegation_id, status=status, stop_reason=reason, stop_detail=detail,
@@ -893,16 +1175,47 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
                    inference_calls=len(inferences), chunk_action_ids=chunk_ids, instruction=public["instruction"],
                    instruction_source=public["instruction_source"], subtask_note=public["subtask_note"],
                    final_observation_id=final_observation, ik_failed_steps=ik, last_policy_action=_last_action(last_row))
+    if passive_lock_summary is not None:
+        receipt["passive_arm_lock"] = passive_lock_summary
+    if kinematic_enabled:
+        receipt["kinematic_health"] = dict(
+            stalled_chunks=stalled_chunks,
+            vel_flip_chunks=vel_flip_chunks,
+            low_straightness_chunks=low_straight_chunks,
+            ik_stress_chunks=ik_stress_chunks,
+            aperture_slip_detected=aperture_slip_any,
+            empty_close_detected=empty_close_any,
+            max_p_hazard=round(max_p_hazard, 4),
+            warnings=kinematic_warnings,
+            monitor_skipped_chunks=monitor_skipped_chunks,
+        )
+    if getattr(settings, "atom_synergy", False):
+        handoff_state = extract_handoff_state(_latest_robot_state(harness))
+        if handoff_state is not None:
+            receipt["handoff_state"] = handoff_state
     if monitor is not None:
         receipt["monitor"] = {key: value for key, value in monitor.items() if key != "streak"}
     if mc_log is not None:
         scores = [item["q_l2"] for item in mc_log]
-        receipt["atom_mc"] = dict(min_probability=settings.atom_mc_min_probability,
-                                  **({"gate_inferences": settings.atom_mc_gate_inferences}
-                                     if getattr(settings, "atom_mc_gate_inferences", None) is not None else {}),
-                                  prompt=getattr(settings, "atom_mc_prompt", "l2_only"), inferences=mc_log,
-                                  q_l2_first=scores[0] if scores else None, q_l2_min=min(scores) if scores else None,
-                                  q_l2_last=scores[-1] if scores else None)
+        mc_entry = dict(min_probability=settings.atom_mc_min_probability,
+                        **({"gate_inferences": settings.atom_mc_gate_inferences}
+                           if getattr(settings, "atom_mc_gate_inferences", None) is not None else {}),
+                        prompt=getattr(settings, "atom_mc_prompt", "l2_only"), inferences=mc_log,
+                        q_l2_first=scores[0] if scores else None, q_l2_min=min(scores) if scores else None,
+                        q_l2_last=scores[-1] if scores else None)
+        if calibrated_mode:
+            cal_scores = [item["calibrated_confidence"] for item in mc_log if "calibrated_confidence" in item]
+            mc_entry.update(
+                calibrated_first=cal_scores[0] if cal_scores else None,
+                calibrated_min=min(cal_scores) if cal_scores else None,
+                calibrated_last=cal_scores[-1] if cal_scores else None,
+                calibration=dict(temperature=cal_temp, logit_bias=cal_bias),
+                remaining_steps_mode=mc_rem_mode,
+            )
+            if last_rejection_diag is not None:
+                mc_entry["risk_factors"] = last_rejection_diag["risk_factors"]
+                mc_entry["suggested_preconditioning"] = last_rejection_diag["suggested_preconditioning"]
+        receipt["atom_mc"] = mc_entry
     if atom_updates is not None:
         receipt["atom_updates"] = atom_updates
     if tracker is not None:
@@ -1025,6 +1338,8 @@ def _supervise(harness, supervisor, settings, public, steps, head_history, monit
     context = dict(task_instruction=(harness.latest or {}).get("task_instruction"),
                    instruction=instruction or public["instruction"],
                    note=public.get("subtask_note"), steps=steps)
+    if getattr(settings, "monitor_goal_aware", False):
+        context["goal_aware"] = True
     if motions is not None:
         context["addendum"] = atom_delegation_gate.supervisor_motions(motions)
     # The head camera at the call start and at up to SEQUENCE_HISTORY earlier checks, oldest first.
@@ -1077,11 +1392,26 @@ def delegation_response(runtime, args, correlation):
     result = runtime.policy_delegate(dict(args), correlation)
     content = [StructuredText(result, projection="owner_record")]
     response = ToolResponse(content, data=result, kind="delegation", data_projection="owner_record")
-    observation_id = result["receipt"].get("final_observation_id")
+    receipt = result["receipt"]
+    observation_id = receipt.get("final_observation_id")
+    # 0-step pre-execution MC rejection moved nothing; skip resending the unchanged observation & 3 images.
+    skip_unchanged_obs = (receipt.get("policy_steps_used") == 0
+                          and receipt.get("stop_reason") == "atom_low_confidence")
     try:
-        if observation_id:
+        if observation_id and not skip_unchanged_obs:
             bundle = runtime.store.read("observation", observation_id)
-            response.content += runtime.observation_content(bundle, correlation, structured=True)
+            if (getattr(runtime, "image_settings", None) or {}).get("feedback_policy") == "adaptive":
+                clean_finish = (receipt.get("status") == "finished"
+                                and receipt.get("stop_reason") != "monitor_takeover")
+                if clean_finish:
+                    obs_kwargs = dict(feedback_context="post_action",
+                                      feedback_receipt=dict(status="completed", reason=receipt.get("stop_reason")))
+                else:
+                    obs_kwargs = dict(feedback_context="post_action", feedback_receipt=receipt,
+                                      full_view_reason=receipt.get("stop_reason") or receipt.get("status"))
+                response.content += runtime.observation_content(bundle, correlation, structured=True, **obs_kwargs)
+            else:
+                response.content += runtime.observation_content(bundle, correlation, structured=True)
     except Exception:
         return output_contract_error(response, 'robot_policy_delegate', 'action_feedback_unavailable', '/content')
     return response

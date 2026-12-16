@@ -40,6 +40,7 @@ def normalize(args, present=lambda text: text):
 
 ARM_FIELDS = ("left_arm_motion", "right_arm_motion")
 MAX_NEXT_MOTIONS = 3
+MAX_NEXT_MOTIONS_SYNERGY = 6
 # wall_oss.atom_level_updates = gripper: per arm of every motion item, the gripper change that ends that arm's part.
 END_FIELDS = ("left_arm_ends_on", "right_arm_ends_on")
 END_EVENTS = ("close", "open", "none")
@@ -65,19 +66,19 @@ def item_ends(item):
     return {side: item[name] for side, name in zip(("left", "right"), END_FIELDS)}
 
 
-def normalize_next_motions(value, present=lambda text: text, holds=False):
+def normalize_next_motions(value, present=lambda text: text, holds=False, *, max_items=MAX_NEXT_MOTIONS):
     """wall_oss.atom_level_updates = gripper: the motions that follow the first one in a call, in order, as a list of
     {left_arm_motion, right_arm_motion, left_arm_ends_on, right_arm_ends_on} (texts stripped, None when absent). At most
-    MAX_NEXT_MOTIONS items, each with at least one active arm motion (both arms cannot be absent / 'Keep still') and
-    both declared end events; every text is checked like the first motion's fields. ``holds``
-    (wall_oss.atom_l1_hold_steps > 0): an item may also give no active arm motion at all, a hold item (both arms keep
-    still, both end events none; see ``is_hold``)."""
+    ``max_items`` items (default 3; 6 under wall_oss.atom_synergy), each with at least one active arm motion (both arms
+    cannot be absent / 'Keep still') and both declared end events; every text is checked like the first motion's fields.
+    ``holds`` (wall_oss.atom_l1_hold_steps > 0): an item may also give no active arm motion at all, a hold item (both
+    arms keep still, both end events none; see ``is_hold``)."""
     if value is None:
         return []
     if not isinstance(value, list):
         raise ValueError("invalid_next_motions: expected a list of motions")
-    if len(value) > MAX_NEXT_MOTIONS:
-        raise ValueError(f"invalid_next_motions: at most {MAX_NEXT_MOTIONS} motions follow the first one")
+    if len(value) > max_items:
+        raise ValueError(f"invalid_next_motions: at most {max_items} motions follow the first one")
     items = []
     for index, item in enumerate(value):
         if not isinstance(item, dict) or not set(item) <= set(ARM_FIELDS + END_FIELDS):

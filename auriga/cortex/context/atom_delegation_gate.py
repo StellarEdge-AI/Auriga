@@ -677,9 +677,166 @@ def _l1_use(use):
     return use
 
 
+# -------------- gate atom_l1_v1, wall_oss.atom_synergy (Bi-Modal System 2 <-> Atomic VLA Synergy v3)
+DELEGATION_MODES = ("whole_step", "coarse_handoff")
+SUPERVISION_MODES = ("adaptive", "every_chunk", "terminal_only")
+MAX_NEXT_MOTIONS_SYNERGY = 6
+
+SYNERGY_TOOL_TEMPLATE = (
+    "Delegate a continuous manipulation step or coarse grasp/transport phase to the dual-arm StellarVLA-Atom visuomotor "
+    "policy (25 Hz native EE pose + gripper chunks). You remain the planner and spatial reasoner; Atom executes fluid "
+    "visuomotor control from three-camera RGB and proprioception without reasoning, counting, reading, or checking its "
+    "own end state. Choose delegation_mode per call: 'whole_step' (default) hands over 1 to 7 ordered motions of a "
+    "complete manipulation step (the first motion plus up to 6 next_motions, switching on gripper close/open or "
+    "supervisor completion); 'coarse_handoff' delegates only the coarse grasp/lift or coarse transport phase and returns "
+    "control to you for millimetre-precision alignment, insertion, or placement with robot_action and geometry_query. "
+    "Task levels sent: {sent_desc} plus your sub_task (L2) and active per-arm motion sentence(s) (L1). "
+    "An arm left out of a motion item is told 'Keep still'; with lock_passive_arm=true (default), the runtime "
+    "kinematically locks that idle arm's pose and gripper to its motion-start state to prevent sympathetic drift and "
+    "reports suppressed deltas in receipt.passive_arm_lock. "
+    "{post_close_desc}"
+    "Memory: {memory_desc} Manual robot_action/robot_wait moves invalidate stale episodic keyframes automatically. "
+    "Confidence & supervision: before executing, a calibrated confidence check may reject an out-of-distribution call "
+    "with status='rejected', stop_reason='atom_low_confidence' and 0 policy steps spent (inspect receipt.atom_mc "
+    "calibrated_confidence and risk_factors: precondition/reposition with robot_action and re-delegate, or execute that "
+    "step directly with robot_action). During execution, supervision_mode ('adaptive' default, 'every_chunk', or "
+    "'terminal_only') checks physical subgoal progress every {every} steps (first non-collision takeover deferred until "
+    "{min_takeover} steps; {streak} consecutive takeover verdict(s) stop the call), waking immediately on kinematic "
+    "stall, IK stress, or jaw slip, and verifying physical object stability before returning monitor_done. Each call may "
+    "use at most {fraction}% of the remaining native budget (up to {steps} steps per motion). "
+    "Scoped recovery: after monitor_takeover, safety_stop, or an imprecise result, inspect the returned RGB/state and "
+    "finish or adjust THAT step with robot_action (or switch to delegation_mode='coarse_handoff' for tight terminal "
+    "alignment); do NOT abandon policy delegation for other independent objects or subsequent subtasks."
+)
+
+SYNERGY_DEVELOPER_TEMPLATE = """
+## Bi-modal System 2 <-> Atomic VLA synergy (StellarVLA-Atom)
+Combine robot_policy_delegate (fast closed-loop visuomotor execution) with robot_action + geometry_query (exact 3D precision and reasoning):
+- Use delegation_mode='whole_step' (default) to hand over 1..7 ordered motions (first motion + up to 6 next_motions) for fluid manipulation steps whose end state does not require reading, counting, or computed exact numbers.
+- Use delegation_mode='coarse_handoff' to delegate coarse grasp/lift (with automatic {post_close}-step post-close lift) or coarse transport, then finish tight-clearance insertion/alignment with robot_action + geometry_query.
+- lock_passive_arm=true (default) kinematically locks any idle ('Keep still') arm to its motion-start pose/gripper and reports suppressed deltas transparently in receipt.passive_arm_lock.
+- If a call returns status='rejected', stop_reason='atom_low_confidence' (0 steps spent), read receipt.atom_mc and either precondition the pose with robot_action before re-delegating or do that step with robot_action.
+- Scoped recovery: if monitor_takeover, safety_stop, or an imprecise end state occurs, inspect the final observation and finish/correct THAT step yourself; keep using robot_policy_delegate for independent objects and later subtasks where it is effective. Always verify physical seating/stability before moving on.
+"""
+
+FIELD_HELP_L1_SYNERGY = {
+    "observation_id": (
+        "Required. Current episode observation_id from the latest observation or action receipt."
+    ),
+    "sub_task": (
+        "Required. Concise L2 subgoal sentence (1..300 chars) naming the target object and intended end state "
+        "(e.g. 'Pick up the mug and place it on the coaster.')."
+    ),
+    "left_arm_motion": (
+        "Optional (at least one arm motion required). Short imperative L1 sentence for the left arm (1..300 chars), "
+        "without naming the arm (e.g. 'Grasp the handle of the red mug.'). Omit to keep the left arm still."
+    ),
+    "right_arm_motion": (
+        "Optional (at least one arm motion required). Short imperative L1 sentence for the right arm (1..300 chars), "
+        "without naming the arm (e.g. 'Place the mug onto the blue coaster.'). Omit to keep the right arm still."
+    ),
+    "left_arm_ends_on": (
+        "Required. Gripper transition ending the left arm's first motion: 'close' (grasp), 'open' (release), or 'none' "
+        "(must be 'none' when left_arm_motion is omitted)."
+    ),
+    "right_arm_ends_on": (
+        "Required. Gripper transition ending the right arm's first motion: 'close' (grasp), 'open' (release), or 'none' "
+        "(must be 'none' when right_arm_motion is omitted)."
+    ),
+    "next_motions": (
+        "Optional ordered list of 1..6 subsequent motion items under the same sub_task (omit for a single-motion call). "
+        "Each item specifies left_arm_motion and/or right_arm_motion plus left_arm_ends_on and right_arm_ends_on "
+        "('close', 'open', or 'none'). No artificial hold item is needed."
+    ),
+    "delegation_mode": (
+        "Optional mode controlling collaboration scope (default 'whole_step'): 'whole_step' delegates a complete "
+        "1..7-motion manipulation step end-to-end; 'coarse_handoff' delegates coarse grasp/lift or transport and hands "
+        "control back to System 2 for precision terminal alignment with robot_action."
+    ),
+    "lock_passive_arm": (
+        "Optional boolean (default true). When true and a motion leaves one arm idle ('Keep still'), kinematically clamps "
+        "the idle arm's EE pose and gripper to its motion-start state (0 m sympathetic drift) and logs suppressed deltas "
+        "in receipt.passive_arm_lock. Set false only when unconstrained dual-arm compliance is desired."
+    ),
+    "supervision_mode": (
+        "Optional VLM supervisor cadence policy (default 'adaptive'): 'adaptive' skips redundant mid-flight VLM calls "
+        "during healthy high-confidence progress and wakes immediately on kinematic stall, velocity reversal, tracking "
+        "residual, IK stress, jaw slip, or terminal verification; 'every_chunk' checks on every scheduled cadence "
+        "interval; 'terminal_only' defers checks to completion or sustained kinematic stall."
+    ),
+    "min_confidence": (
+        "Optional calibrated MCJudge confidence floor in [0.0, 1.0] overriding this run's default gate threshold for "
+        "this call only (pass 0.0 to bypass pre-execution rejection while still logging calibrated confidence)."
+    ),
+    "omit_global_task": (
+        "Optional boolean (default false). Set true only to hide the episode's Global Task (L3) line and condition Atom "
+        "solely on sub_task (L2) and the per-arm L1 motion."
+    ),
+    "subtask_note": (
+        "Optional short note (1..1000 chars) passed only to the camera supervisor stating the expected physical end state "
+        "and stability criteria; not sent to the policy."
+    ),
+    "delegation_id": (
+        "Optional caller-chosen idempotency ID (1..128 chars); omission derives it from the call."
+    ),
+}
+
+EXAMPLES_L1_SYNERGY = [
+    dict(
+        observation_id="obs_1",
+        sub_task="Pick up the mug and place it onto the mat.",
+        right_arm_motion="Grasp the mug on the table.",
+        left_arm_ends_on="none",
+        right_arm_ends_on="close",
+        next_motions=[
+            dict(right_arm_motion="Place the mug upright onto the mat.", left_arm_ends_on="none", right_arm_ends_on="open"),
+        ],
+        delegation_mode="whole_step",
+        lock_passive_arm=True,
+        supervision_mode="adaptive",
+        subtask_note="Mug seated upright and stable on the mat after release.",
+    ),
+    dict(
+        observation_id="obs_2",
+        sub_task="Grasp the peg for precision insertion.",
+        left_arm_motion="Grasp the wooden peg near its upper end.",
+        left_arm_ends_on="close",
+        right_arm_ends_on="none",
+        delegation_mode="coarse_handoff",
+        lock_passive_arm=True,
+        subtask_note="Peg grasped and lifted clear for System 2 precision insertion.",
+    ),
+]
+
+
+def _render_synergy(steps, every, streak, fraction, memory, global_task, post_close, min_takeover):
+    sent_desc = ("the episode's native Global Task (L3)" if global_task == "send"
+                 else "L2 + L1 only (Global Task omitted)")
+    memory_desc = ("episodic keyframe memory (bounded recent + long-term frames across calls)."
+                   if memory == "episode" else "fresh empty memory per call.")
+    post_close_desc = (
+        f"When the last motion ends on a gripper close, the policy continues for {post_close} steps "
+        f"({post_close / 25:.2f} s at 25 Hz) under the same text so the grasp lifts cleanly before returning "
+        "(no 'Keep still' hold item needed). "
+        if post_close > 0 else ""
+    )
+    tool_text = SYNERGY_TOOL_TEMPLATE.format(
+        sent_desc=sent_desc,
+        post_close_desc=post_close_desc,
+        memory_desc=memory_desc,
+        every=every,
+        min_takeover=min_takeover,
+        streak=streak,
+        fraction=int(round(fraction * 100)),
+        steps=steps,
+    )
+    dev_text = SYNERGY_DEVELOPER_TEMPLATE.format(post_close=post_close)
+    return tool_text, dev_text
+
+
 def tool_description_l1(steps=2000, every=32, streak=1, fraction=0.8, memory="episode", global_task="send",
                         use="every", updates="fixed", post_close=0, min_motions=1, hold=0, whole_step=False,
-                        whole_step_narrow_own=False):
+                        whole_step_narrow_own=False, synergy=False, min_takeover=0):
     """``every``: policy steps between supervisor checks of a call with an Atom Task (every call at this gate);
     ``global_task``: wall_oss.atom_global_task; ``use``: wall_oss.atom_l1_use; ``updates``:
     wall_oss.atom_level_updates ('gripper': a call carries the motion list of one step); ``post_close``:
@@ -688,7 +845,10 @@ def tool_description_l1(steps=2000, every=32, streak=1, fraction=0.8, memory="ep
     min motions 2: a hold item of that many policy steps when nothing follows); ``whole_step``:
     wall_oss.atom_l1_whole_step in force (True, with min motions 2, hold items and atom_l1_use = suited:
     WHOLE_STEP_TOOL and the whole-step list rule); ``whole_step_narrow_own``: wall_oss.atom_l1_whole_step_narrow_own
-    (True, with whole_step: WHOLE_STEP_NARROW_OWN_TOOL); the defaults leave the text unchanged."""
+    (True, with whole_step: WHOLE_STEP_NARROW_OWN_TOOL); ``synergy``: wall_oss.atom_synergy; the defaults leave the
+    text unchanged."""
+    if synergy:
+        return _render_synergy(steps, every, streak, fraction, memory, global_task, post_close, min_takeover)[0]
     gripper = _l1_gripper(updates)
     min2 = _l1_min2(updates, min_motions, hold)
     whole = _l1_whole(updates, min_motions, hold, _l1_use(use), whole_step)
@@ -713,7 +873,9 @@ def tool_description_l1(steps=2000, every=32, streak=1, fraction=0.8, memory="ep
 
 def developer_text_l1(steps=2000, every=32, streak=1, fraction=0.8, memory="episode", global_task="send",
                       use="every", updates="fixed", post_close=0, min_motions=1, hold=0, whole_step=False,
-                      whole_step_narrow_own=False):
+                      whole_step_narrow_own=False, synergy=False, min_takeover=0):
+    if synergy:
+        return _render_synergy(steps, every, streak, fraction, memory, global_task, post_close, min_takeover)[1]
     gripper = _l1_gripper(updates)
     min2 = _l1_min2(updates, min_motions, hold)
     whole = _l1_whole(updates, min_motions, hold, _l1_use(use), whole_step)
@@ -750,15 +912,11 @@ def adjust_schema(schema):
     return schema
 
 
-def adjust_schema_l1(schema, updates="fixed", per_call_omit=True, min_motions=1, hold=0):
+def adjust_schema_l1(schema, updates="fixed", per_call_omit=True, min_motions=1, hold=0, synergy=False):
     """The robot_policy_delegate input schema at atom_l1_v1: sub_task (required) and the two arm motion fields (at least
     one is required, checked at admission); no instruction. With wall_oss.atom_level_updates = gripper also the required
-    left_arm_ends_on / right_arm_ends_on (close, open or none) and next_motions: up to three further {left_arm_motion,
-    right_arm_motion, left_arm_ends_on, right_arm_ends_on} items (at least one arm each, both end events required).
-    ``per_call_omit`` (wall_oss.atom_per_call_omit): false leaves out the optional omit_global_task field (a call that
-    passes it is refused at admission, runtime/policy/delegation.py). ``min_motions`` (wall_oss.atom_l1_min_motions) 2:
-    next_motions is required (at least one item); ``hold`` (wall_oss.atom_l1_hold_steps) > 0: an item may leave both arm
-    motions out (a hold item: both end events none, checked at admission)."""
+    left_arm_ends_on / right_arm_ends_on (close, open or none) and next_motions: up to three further items (or up to six
+    under wall_oss.atom_synergy, alongside delegation_mode, lock_passive_arm and supervision_mode)."""
     schema["properties"].pop("instruction", None)
     for name in L1_FIELDS:
         schema["properties"][name] = dict(type="string", minLength=1, maxLength=MAX_LEVEL_CHARS)
@@ -776,11 +934,21 @@ def adjust_schema_l1(schema, updates="fixed", per_call_omit=True, min_motions=1,
                 for name in ("left_arm_motion", "right_arm_motion")}
         item.update({name: dict(type="string", enum=list(ENDS_ON), description=helps[name])
                      for name in ends})
-        schema["properties"]["next_motions"] = dict(type="array", maxItems=3, items=dict(
+        max_next = MAX_NEXT_MOTIONS_SYNERGY if synergy else 3
+        schema["properties"]["next_motions"] = dict(type="array", maxItems=max_next, items=dict(
             type="object", properties=item, required=list(ends), minProperties=2 if hold else 3,
             additionalProperties=False))
         schema["required"] = ["observation_id", "sub_task", *ends]
         if min2:
             schema["properties"]["next_motions"]["minItems"] = 1
             schema["required"].append("next_motions")
+    if synergy:
+        schema["properties"]["delegation_mode"] = dict(
+            type="string", enum=list(DELEGATION_MODES), default="whole_step")
+        schema["properties"]["lock_passive_arm"] = dict(
+            type="boolean", default=True)
+        schema["properties"]["supervision_mode"] = dict(
+            type="string", enum=list(SUPERVISION_MODES), default="adaptive")
+        schema["properties"]["min_confidence"] = dict(
+            type="number", minimum=0.0, maximum=1.0)
     return schema

@@ -131,6 +131,8 @@ def create_registry(extra_specs=(), *, runtime=None):
         observe3d = (*observe3d, obs3d_action_overlay(runtime))
     pose_skill = pose_skill_enabled(runtime)
     config = getattr(runtime, 'config', None)
+    if config is None and hasattr(runtime, 'features') and hasattr(runtime, 'wall_oss'):
+        config = runtime
     # 兼容仅传入 Config 的校验调用（如 gateway cli.py 检查 disabled_tools），从 runtime.config 或 runtime 读取环境配置。
     backend_config = getattr(runtime, 'config', runtime)
     environment = getattr(getattr(backend_config, 'backend', None), 'environment', None)
@@ -149,16 +151,21 @@ def create_registry(extra_specs=(), *, runtime=None):
         atom = atom_settings(config.wall_oss)
     else:
         gate, budget, monitor, atom = 'none', 400, (64, 1, 0.8), (24, 'episode', 'fixed', 'send')
+    catalog_profile = getattr(getattr(config, 'features', None), 'tool_catalog_profile', 'full_v1')
+    task_plan_required = getattr(getattr(config, 'features', None), 'task_plan_required', True)
     definitions = {item['name']: item for item in (public_definitions(vggt_height=selected or False, object_table=object_table,
                                                                       scene3d=scene3d, observe3d=observe3d,
                                                                       pose_skill=pose_skill, wall_oss_gate=gate,
                                                                       wall_oss_call_budget=budget, wall_oss_monitor=monitor,
                                                                       wall_oss_atom=atom, episode_memory=episode_memory,
-                                                                      per_robot_frames=per_robot_frames)
+                                                                      per_robot_frames=per_robot_frames,
+                                                                      catalog_profile=catalog_profile,
+                                                                      task_plan_required=task_plan_required)
                    if (selected or object_table or scene3d or any(observe3d))
                    else public_definitions(pose_skill=pose_skill, wall_oss_gate=gate, wall_oss_call_budget=budget,
                                            wall_oss_monitor=monitor, wall_oss_atom=atom, episode_memory=episode_memory,
-                                           per_robot_frames=per_robot_frames))}
+                                           per_robot_frames=per_robot_frames, catalog_profile=catalog_profile,
+                                           task_plan_required=task_plan_required))}
     effects = dict(robot_action=action_effect, robot_wait='physical', robot_policy_step='physical',
         robot_policy_delegate='physical',
         program_run='physical', task_plan=plan_effect, operation_memory=memory_effect,
@@ -167,7 +174,7 @@ def create_registry(extra_specs=(), *, runtime=None):
         task_plan=plan_parallel, operation_memory=memory_parallel, robot_information=True,
         robot_contact_overlay=True, robot_action_status=True, robot_capabilities=True, history_list_actions=True,
         history_view_observation=True, history_read_trace=True, program_status=True, vision_compare=True,
-        pose_plan=True)
+        pose_plan=True, tool_guide=True)
     extra_specs = tuple(extra_specs)
     # 环境适配器通过 ToolContribution 声明原位替换、末尾追加、定义改写与目录后处理，保持各环境工具顺序不变。
     contribution = adapter.contribute_tools(runtime, backend_config)

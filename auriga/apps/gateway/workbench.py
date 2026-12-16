@@ -312,7 +312,7 @@ class Workbench(WorkbenchRoutes):
         self.harness = Harness(self.store, self.robot, max_actions, actor_payload_profile=actor_payload_profile, enable_wait=enable_wait,
                                observation_profile=observation_profile, motion_review=self.motion_review,
                                grasp_memory_store=self.grasp_memory_store, vision_compare=vision_compare, config=self.config,
-                               task_plan_required=True, tool_specs=configured_specs)
+                               task_plan_required=self.config.features.task_plan_required, tool_specs=configured_specs)
         from ...core.storage.frame_retention import install as install_storage  # storage.* (default off)
         install_storage(self.harness, self.config)
         self._adapter.bind_robot(self.robot, self.harness)
@@ -334,6 +334,8 @@ class Workbench(WorkbenchRoutes):
         # Published ToolSpec.parallel per actor tool (True | False | "request_dependent"), for MCP readOnlyHint.
         self.session.tool_parallel_hints = {tool["name"]: tool["parallel"]
                                             for tool in self.harness.tool_registry.manifest(self.harness)["tools"]}
+        if getattr(self.harness, "_lean_compact", None) is not None:
+            self.session.lean_pinned_calls = self.harness._lean_compact.pinned_calls
         self.terminal = None
         self.status = "starting"
         self.starting = True
@@ -539,7 +541,8 @@ class Workbench(WorkbenchRoutes):
             episode_memory = compliance_profile(self.config) is not None
             instructions = actor_instructions(actor_ctx.observation_contract, actor_ctx.handoff_text,
                 source_root=source_root, operation_memory=operation_memory, harness_source=harness_source,
-                package_install=package_install, episode_memory=episode_memory, **actor_ctx.contract_overrides)
+                package_install=package_install, episode_memory=episode_memory,
+                task_plan_required=self.config.features.task_plan_required, **actor_ctx.contract_overrides)
             if actor_ctx.instructions_suffix:
                 instructions += actor_ctx.instructions_suffix
             if self.visual_review_model and not {"vision_review", "operation_verify"}.intersection(self.config.features.disabled_tools):

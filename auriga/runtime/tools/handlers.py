@@ -351,3 +351,28 @@ def pose_plan(runtime, args, correlation):
     """features.pose_skill: read-only pose planning from the object table (auriga/pose_skill.py)."""
     from ...perception.external.pose_skill import handle
     return handle(runtime, args, correlation)
+
+
+def tool_guide(runtime, args, correlation):
+    """Read-only per-field input guide and examples for any published tool (features.tool_catalog_profile='layered_v1')."""
+    from .definitions import input_guide_entries
+    tool_name = args["tool"]
+    topic = args.get("topic")
+    role = "program" if correlation.get("program_id") else "actor"
+    try:
+        spec = runtime.tool_registry.spec(tool_name, role=role)
+    except Exception:
+        raise ValueError(f"unknown_tool_for_guide:{tool_name}")
+    schema = spec.definition.get("inputSchema") or {}
+    all_entries = input_guide_entries(schema)
+    examples = deepcopy(schema.get("examples") or [])
+    if topic is not None:
+        needle = topic.lower()
+        matched = [entry for entry in all_entries if needle in entry.lower()]
+        topic_matched = bool(matched)
+        entries = matched if topic_matched else all_entries
+    else:
+        topic_matched = True
+        entries = all_entries
+    payload = dict(tool=tool_name, topic=topic, entries=entries, examples=examples, topic_matched=topic_matched)
+    return ToolOutput(payload, projection="owner_record").response()

@@ -130,7 +130,9 @@ def tool_description(gate, call_budget=2000, monitor_every=64, monitor_streak=1,
                                                         atom[5] if len(atom) > 5 else 0,
                                                         atom[7] if len(atom) > 7 else 1,
                                                         atom[8] if len(atom) > 8 else 0, whole_step(atom),
-                                                        whole_step_narrow_own(atom))
+                                                        whole_step_narrow_own(atom),
+                                                        synergy=synergy_enabled(atom),
+                                                        min_takeover=synergy_min_takeover(atom))
     return MECHANISM
 
 
@@ -143,6 +145,16 @@ def whole_step(atom):
 def whole_step_narrow_own(atom):
     """wall_oss.atom_l1_whole_step_narrow_own from an ``atom_settings`` tuple: False when off (no element 10)."""
     return bool(len(atom) > 10 and atom[10])
+
+
+def synergy_enabled(atom):
+    """wall_oss.atom_synergy from an ``atom_settings`` tuple: False when off (no element 11)."""
+    return bool(len(atom) > 11 and atom[11])
+
+
+def synergy_min_takeover(atom):
+    """wall_oss.monitor_min_takeover_steps from an ``atom_settings`` tuple when synergy is on (else 0)."""
+    return int(atom[12]) if len(atom) > 12 and atom[11] else 0
 
 
 def fixed_budget(gate):
@@ -184,18 +196,24 @@ def motions_only(gate):
     return gate == atom_delegation_gate.GATE_L1
 
 
-def field_help(gate, updates="fixed", per_call_omit=True, min_motions=1, hold=0, whole_step=False):
+def field_help(gate, updates="fixed", per_call_omit=True, min_motions=1, hold=0, whole_step=False, synergy=False):
     """Gate-specific overrides of robot_policy_delegate field help (empty for none). ``updates``:
     wall_oss.atom_level_updates (gate atom_l1_v1 with 'gripper' describes the motion list); ``per_call_omit``:
     wall_oss.atom_per_call_omit (false drops the omit_global_task help at gate atom_l1_v1); ``min_motions``:
     wall_oss.atom_l1_min_motions (2: next_motions is required); ``hold``: wall_oss.atom_l1_hold_steps (> 0: it may hold
     a hold item); ``whole_step`` (wall_oss.atom_l1_whole_step in force): the two arm fields without the grasp /
-    withdrawal examples and the next_motions hold sentence for a step of a single motion."""
+    withdrawal examples and the next_motions hold sentence for a step of a single motion; ``synergy``:
+    wall_oss.atom_synergy."""
     if gate == atom_delegation_gate.GATE:
         return dict(atom_delegation_gate.FIELD_HELP)
     if gate == atom_delegation_gate.GATE_L3L2:
         return dict(atom_delegation_gate.FIELD_HELP_L3L2)
     if gate == atom_delegation_gate.GATE_L1:
+        if synergy:
+            help_l1 = dict(atom_delegation_gate.FIELD_HELP_L1_SYNERGY)
+            if not per_call_omit:
+                help_l1.pop("omit_global_task", None)
+            return help_l1
         if updates == "gripper" and min_motions == 2:
             help_l1 = dict(atom_delegation_gate.FIELD_HELP_L1_GRIPPER_MIN2 if hold
                            else atom_delegation_gate.FIELD_HELP_L1_GRIPPER_MIN2_NO_HOLD)
@@ -210,12 +228,14 @@ def field_help(gate, updates="fixed", per_call_omit=True, min_motions=1, hold=0,
     return dict(PICKPLACE_V9_FIELD_HELP) if gate == "pickplace_v9" else {}
 
 
-def examples(gate, updates="fixed", min_motions=1, hold=0, whole_step=False):
+def examples(gate, updates="fixed", min_motions=1, hold=0, whole_step=False, synergy=False):
     if gate == atom_delegation_gate.GATE:
         return [dict(item) for item in atom_delegation_gate.EXAMPLES]
     if gate == atom_delegation_gate.GATE_L3L2:
         return [dict(item) for item in atom_delegation_gate.EXAMPLES_L3L2]
     if gate == atom_delegation_gate.GATE_L1:
+        if synergy:
+            return [dict(item) for item in atom_delegation_gate.EXAMPLES_L1_SYNERGY]
         if updates == "gripper" and min_motions == 2 and hold:
             if whole_step:
                 # wall_oss.atom_l1_whole_step in force: three motions of any kind, then the same hold-item example.
@@ -299,6 +319,8 @@ def atom_settings(settings):
             getattr(settings, "atom_l1_hold_steps", 0) if gripper else 0)
     if atom_l1_whole_step(settings):
         atom += (True,) + ((True,) if atom_l1_whole_step_narrow_own(settings) else ())
+    if getattr(settings, "atom_synergy", False):
+        atom += (False,) * max(0, 11 - len(atom)) + (True, int(getattr(settings, "monitor_min_takeover_steps", 0)))
     return atom
 
 
@@ -324,6 +346,8 @@ def developer_instructions(config):
                                                       settings.monitor_takeover_consecutive,
                                                       settings.call_budget_fraction, memory, global_task, use, updates,
                                                       post_close, min_motions, hold, whole_step(atom),
-                                                      whole_step_narrow_own(atom))
+                                                      whole_step_narrow_own(atom),
+                                                      synergy=synergy_enabled(atom),
+                                                      min_takeover=synergy_min_takeover(atom))
     return developer_pickplace_v9(published_budget(settings), monitor_steps(settings),
                                   settings.monitor_takeover_consecutive, settings.call_budget_fraction)

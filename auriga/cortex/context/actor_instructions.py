@@ -127,9 +127,15 @@ CALIBRATED_OBSERVATION_INSTRUCTIONS = """Your observation contract supplies RGB,
 LEGACY_OBSERVATION_INSTRUCTIONS = """Your observation contract is RGB, measured arm joints and link6 poses, and your gripper command history. Static robot structure is separately supplied by robot_information; it does not supply current base or camera calibration. Exact camera intrinsics, extrinsics, hand-eye transforms, simulator scene state, contact truth and scoring internals are unavailable. Do not assume metric depth or invent calibration; use visible evidence and report uncertainty."""
 
 
+OPTIONAL_PLANNING_INSTRUCTIONS = (
+    "task_plan is optional advisory state in this run: you do not need to call task_plan before acting or delegating. "
+    "Use task_plan only when you choose to record a multi-stage plan, attention item, or evidence ledger across complex recovery."
+)
+
+
 def instructions(observation_contract, handoff_text, *, source_root=None, operation_memory=True,
                  task=TASK_INSTRUCTIONS, execution=INSTRUCTIONS, harness_source=True, package_install=True,
-                 episode_memory=False):
+                 episode_memory=False, task_plan_required=True):
     """The startup contract: task, planning, execution, observation contract and handoff policy sections.
 
     ``source_root``: None in the agent sandbox (the published source is mounted at /harness), else the host path of
@@ -161,7 +167,8 @@ def instructions(observation_contract, handoff_text, *, source_root=None, operat
         execution = execution.replace(OPERATION_MEMORY_INSTRUCTIONS, "\n")
     elif episode_memory:
         execution = execution.replace(OPERATION_MEMORY_INSTRUCTIONS, EPISODE_MEMORY_INSTRUCTIONS)
-    text = (task + "\n## Task plan and current concerns\n" + PLANNING_INSTRUCTIONS
+    planning_text = PLANNING_INSTRUCTIONS if task_plan_required else OPTIONAL_PLANNING_INSTRUCTIONS
+    text = (task + "\n## Task plan and current concerns\n" + planning_text
             + "\n\n" + execution + "\n## Observation contract\n" + observation_contract)
     return text if handoff_text is None else text + "\n\n## Run handoff policy\n" + handoff_text
 

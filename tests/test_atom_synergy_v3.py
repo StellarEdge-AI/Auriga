@@ -1,0 +1,457 @@
+"""Comprehensive regression tests for Atom Synergy v3 (P0 token/cache hygiene + P1/Confidence-Synergy)."""
+import io
+import json
+import math
+import tempfile
+import unittest
+from copy import deepcopy
+from pathlib import Path
+from unittest.mock import patch
+import urllib.error
+
+import numpy as np
+
+from auriga.core.config import Config, ConfigError
+from auriga.core.presentation.actor_output import ActorOutput
+from auriga.core.presentation.actor_payload import lean_v2_display
+from auriga.core.presentation.actor_presentation import ActorPresentation
+from auriga.core.presentation.lean_compact import LeanCompact, TOOLS as LEAN_COMPACT_TOOLS
+from auriga.core.presentation.lean_projection import SUMMARIZED_TOOLS, project_request, summarize_text
+from auriga.core.storage.store import Store
+from auriga.core.tool_output import StructuredText, ToolResponse
+from auriga.cortex.context.actor_instructions import OPTIONAL_PLANNING_INSTRUCTIONS, instructions as actor_instructions
+from auriga.cortex.session.codex import CodexSession
+from auriga.cortex.session.model_proxy import ModelRequestProxy
+from auriga.robot.model.arx_contract import EE_CHUNK_POSE_CONVENTION, FRAME_ID, validate_ee_chunk
+from auriga.robot.motion.ee_chunk_motion import clamp_passive_arms
+from auriga.runtime.policy import delegation
+from auriga.runtime.policy.confidence_signals import (
+    assess_chunk_health,
+    calibrate_probability,
+    compute_mc_remaining_steps,
+    select_replan_steps,
+    should_run_adaptive_monitor,
+)
+from auriga.runtime.policy.progress_monitor import GptProgressMonitor, SEQUENCE_TEXT_GOAL_AWARE, sequence_prompt
+from auriga.runtime.tools.builtins import create_registry
+from auriga.runtime.tools.definitions import public_definitions
+from auriga.runtime.tools.output_contracts import CONTRACTS
+from auriga.runtime.tools.registry import validator_for
+from test_atom_l1_gripper import GRASP, GRIP, PLACE, SUB, GripperPolicy, closing, ends, opening
+from test_policy_delegation import DelegationFixture, FakeMonitor, FakePolicy, temporary
+
+
+def _make_row(left_xyz=(0.1, 0.2, 0.3), right_xyz=(0.4, -0.2, 0.3), left_g=1.0, right_g=1.0):
+    return dict(
+        left_ee_pose=[*left_xyz, 1.0, 0.0, 0.0, 0.0],
+        right_ee_pose=[*right_xyz, 1.0, 0.0, 0.0, 0.0],
+        left_ee_joint_state=[left_g],
+        right_ee_joint_state=[right_g],
+    )
+
+
+class P0ReceiptHygieneTests(unittest.TestCase):
+    def test_lean_v2_offloads_huge_collision_witnesses_and_preserves_diagnostics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp), dict(run_id="r", episode_id="e", env_instance_id="v", env_generation=1))
+            witnesses = [
+                dict(
+                    kind="self_collision",
+                    trajectory_sample_index=i,
+                    link_names=["link4", "link2"],
+                    sphere_indices=[i % 10, (i + 3) % 10],
+                    sphere_centers_m=[[0.1, 0.2, 0.3], [0.11, 0.2, 0.3]],
+                    effective_sphere_radii_m=[0.05, 0.05],
+                    penetration_m=0.05 - i * 1e-4,
+                )
+                for i in range(250)
+            ]
+            payload = dict(
+                receipt=dict(
+                    status="failed",
+                    effective_tolerances=dict(position_m=0.01, orientation_rad=0.15),
+                    object_state_delta=dict(moved=False),
+                    endpoint_residual_m=dict(dx_m=0.004, dy_m=-0.002, dz_m=0.011),
+                    failure_feedback=dict(
+                        arm="left",
+                        candidates=[
+                            dict(
+                                stage="trajopt",
+                                position_error_m=0.003,
+                                orientation_error_rad=0.04,
+                                constraint_witness=dict(
+                                    available=True,
+                                    samples_checked=64,
+                                    joint_limit_violations=[dict(joint_name="joint4", margin_rad=-0.02)],
+                                    collision_model_witnesses=witnesses,
+                                ),
+                            )
+                        ],
+                    ),
+                )
+            )
+            raw_size = len(json.dumps(payload))
+            out = ActorOutput(store, ActorPresentation(store), payload_profile="lean_v2")
+            wire = out.present(
+                ToolResponse([StructuredText(payload, "action_display")], data=payload, kind="action"),
+                tool="robot_action",
+            )
+            displayed = json.loads(wire["contentItems"][0]["text"])
+            disp_size = len(wire["contentItems"][0]["text"])
+            self.assertLess(disp_size, raw_size * 0.10)
+            cw = displayed["receipt"]["failure_feedback"]["candidates"][0]["constraint_witness"]
+            self.assertEqual(len(cw["collision_model_witnesses"]), 3)
+            self.assertEqual(cw["collision_model_witness_count"], 250)
+            self.assertEqual(cw["collision_model_witnesses_omitted_count"], 247)
+            self.assertTrue(cw["collision_model_witnesses_ref"].startswith("artifact:"))
+            # Control-critical diagnostics 100% preserved:
+            self.assertEqual(cw["joint_limit_violations"], [dict(joint_name="joint4", margin_rad=-0.02)])
+            self.assertEqual(displayed["receipt"]["effective_tolerances"], dict(position_m=0.01, orientation_rad=0.15))
+            self.assertEqual(displayed["receipt"]["object_state_delta"], dict(moved=False))
+            self.assertEqual(displayed["receipt"]["endpoint_residual_m"], dict(dx_m=0.004, dy_m=-0.002, dz_m=0.011))
+            # Artifact is readable with full 250 entries:
+            _, raw_art = store.resolve_artifact(cw["collision_model_witnesses_ref"], allowed_scopes=("actor",))
+            self.assertEqual(len(json.loads(raw_art)["collision_model_witnesses"]), 250)
+            # exact=True (detail='full') keeps full witnesses untouched:
+            wire_full = out.present(
+                ToolResponse([StructuredText(payload, "action_display")], data=payload, kind="action"),
+                tool="robot_action",
+                exact=True,
+            )
+            full_cw = json.loads(wire_full["contentItems"][0]["text"])["receipt"]["failure_feedback"]["candidates"][0]["constraint_witness"]
+            self.assertEqual(len(full_cw["collision_model_witnesses"]), 250)
+            store.close()
+
+    def test_lean_v2_compacts_trajectory_feedback_samples_keeping_worst_error(self):
+        samples = [dict(native_step=i, arms=dict(left=dict(q_rad=[i * 0.01] * 6))) for i in range(25)]
+        payload = dict(
+            trajectory_feedback=dict(
+                available=True,
+                trajectory_feedback_ref="artifact:tf-1",
+                final_measured_jaws=dict(arms=dict(left=dict(position_m=[0.02, 0.02]))),
+                measured_command_error=dict(native_step=11, arm="left", max_abs_joint_error_rad=0.19),
+                measured=dict(samples=samples),
+                planned=dict(samples=samples),
+                unexecuted_candidates=[dict(arm="left", samples=samples)],
+                overlays=dict(measured=dict(camera_id="cam_head")),
+            )
+        )
+        projected = lean_v2_display(payload, tool="robot_action")
+        tf = projected["trajectory_feedback"]
+        self.assertEqual([s["native_step"] for s in tf["measured"]["samples"]], [0, 11, 24])
+        self.assertEqual(tf["measured"]["samples_total"], 25)
+        self.assertEqual(tf["measured"]["samples_omitted_count"], 22)
+        self.assertEqual([s["native_step"] for s in tf["planned"]["samples"]], [0, 11, 24])
+        self.assertEqual([s["native_step"] for s in tf["unexecuted_candidates"][0]["samples"]], [0, 24])
+        self.assertEqual(tf["measured_command_error"]["native_step"], 11)
+        self.assertEqual(tf["final_measured_jaws"], dict(arms=dict(left=dict(position_m=[0.02, 0.02]))))
+
+
+class P0CacheSchemaAndTaskPlanTests(unittest.TestCase):
+    def test_lean_projection_and_compact_support_robot_policy_delegate_and_pins(self):
+        self.assertIn("robot_policy_delegate", SUMMARIZED_TOOLS)
+        self.assertIn("robot_policy_delegate", LEAN_COMPACT_TOOLS)
+        delegate_reply = dict(
+            request=dict(sub_task="Put mug on coaster."),
+            receipt=dict(
+                delegation_id="d1",
+                status="finished",
+                stop_reason="motions_done",
+                policy_steps_used=48,
+                max_policy_steps=200,
+                inference_calls=2,
+                motions_given=2,
+                motion_reached=2,
+                final_observation_id="obs_9",
+                passive_arm_lock=dict(locked_arms=["left"], clamped_rows=48, max_suppressed_pos_delta_m=0.221),
+                atom_mc=dict(min_probability=0.3, q_l2_first=0.82, q_l2_min=0.79, q_l2_last=0.80),
+                monitor=dict(last=dict(policy_steps=48, verdict="normal", confidence=0.9)),
+                kinematic_health=dict(warnings=[], stalled_chunks=0, aperture_slip_detected=False),
+            ),
+        )
+        summary = summarize_text("robot_policy_delegate", json.dumps(delegate_reply))
+        self.assertIn("motions_done", summary)
+        self.assertIn("passive_arm_lock", summary)
+        self.assertIn("0.221", summary)
+
+        # Verify LeanCompact pins reference call_id and project_request keeps pinned call unchanged across blocks:
+        lc = LeanCompact(anchor_period=2)
+        ref_obs = dict(
+            bundle=dict(observation_id="obs_1", sim_step=0, cameras=[dict(camera_id="cam_head")]),
+            robot_state=dict(arms=dict(left=dict(joint_names=["j1"]))),
+            camera_calibration=dict(cameras=dict(cam_head=dict(fx=500))),
+            camera_pose_sample=dict(cameras=dict(cam_head=dict(pos=[0, 0, 1]))),
+        )
+        resp = dict(contentItems=[dict(type="inputText", text=json.dumps(ref_obs))])
+        # Call 0 (anchor), call 1 (non-anchor, holds reference -> must be pinned!)
+        lc.apply("robot_observe", {}, dict(contentItems=[dict(type="inputText", text="{}")]), epoch=1, thread="t", call_id="c0")
+        lc.apply("robot_policy_delegate", {}, resp, epoch=1, thread="t", call_id="c1")
+        self.assertIn("c1", lc.pinned_calls())
+        req = dict(input=[
+            dict(type="function_call", call_id="c0", name="robot_observe", arguments="{}"),
+            dict(type="function_call_output", call_id="c0", output=[dict(type="input_text", text=json.dumps(ref_obs))]),
+            dict(type="function_call", call_id="c1", name="robot_policy_delegate", arguments="{}"),
+            dict(type="function_call_output", call_id="c1", output=[dict(type="input_text", text=json.dumps(ref_obs))]),
+            dict(type="function_call", call_id="c2", name="robot_policy_delegate", arguments="{}"),
+            dict(type="function_call_output", call_id="c2", output=[dict(type="input_text", text=json.dumps(delegate_reply))]),
+        ])
+        projected = project_request(req, k=1, block=2, keep=lc.pinned_calls())
+        # Step 2 (call_id='c1') is closed non-anchor in block 1, but pinned -> kept verbatim!
+        self.assertEqual(projected["input"][3]["output"][0]["text"], json.dumps(ref_obs))
+
+    def test_layered_v1_catalog_trims_guide_duplication_and_exposes_tool_guide(self):
+        full = public_definitions(catalog_profile="full_v1")
+        layered = public_definitions(catalog_profile="layered_v1", task_plan_required=False)
+        full_chars = sum(len(json.dumps(item)) for item in full)
+        layered_chars = sum(len(json.dumps(item)) for item in layered)
+        self.assertLess(layered_chars, full_chars * 0.65)
+        by_name = {item["name"]: item for item in layered}
+        self.assertIn("tool_guide", by_name)
+        self.assertTrue(by_name["tool_guide"].get("deferLoading"))
+        for deferred in ("operation_memory", "robot_contact_overlay", "history_list_actions", "task_plan"):
+            self.assertTrue(by_name[deferred].get("deferLoading"), deferred)
+        self.assertIn("Available request.kind values:", by_name["geometry_query"]["description"])
+        # Every tool_guide example validates:
+        self.assertEqual(
+            list(validator_for(by_name["tool_guide"]["inputSchema"]).iter_errors(by_name["tool_guide"]["inputSchema"]["examples"][0])),
+            [],
+        )
+
+    def test_anchor_preserving_trim_keeps_initial_anchor_pinned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proxy = ModelRequestProxy("http://127.0.0.1:9", image_trim=True, image_trim_mode="anchor_preserving",
+                                      max_inline_images=24)
+            # Build 12 steps x 3 images = 36 images (exceeds limit 24)
+            img = dict(type="input_image", image_url="data:image/webp;base64," + "A" * 200)
+            items = []
+            for step in range(12):
+                items.append(dict(type="function_call", call_id=f"c{step}", name="robot_observe", arguments="{}"))
+                items.append(dict(type="function_call_output", call_id=f"c{step}", output=[deepcopy(img), deepcopy(img), deepcopy(img)]))
+            req = dict(model="gpt-6.2-sol", input=items)
+            body = json.dumps(req).encode()
+            state = dict(identity=dict(native_thread_id="t1"))
+            trimmed, _ = proxy._prepare_responses_body(state, req, body)
+            # Step 0 images (first 3 images) remain pinned as real input_image items!
+            step0_out = trimmed["input"][1]["output"]
+            self.assertTrue(all(p.get("type") == "input_image" for p in step0_out))
+            # Forwarded inline image count is well under limit:
+            self.assertLessEqual(len(proxy.wire.image_locations(trimmed)), 24)
+            proxy.close()
+
+    def test_task_plan_required_false_instructions_and_config(self):
+        cfg = Config.from_dict(dict(features=dict(task_plan_required=False)))
+        self.assertFalse(cfg.features.task_plan_required)
+        self.assertEqual(cfg.to_dict()["features"]["task_plan_required"], False)
+        # Default omits task_plan_required for golden identity:
+        self.assertNotIn("task_plan_required", Config().to_dict()["features"])
+        text = actor_instructions("obs", None, task_plan_required=False)
+        self.assertIn(OPTIONAL_PLANNING_INSTRUCTIONS, text)
+
+
+class P1PassiveLockMemoryAndConfidenceTests(DelegationFixture):
+    def test_ee_chunk_contract_and_clamp_passive_arms(self):
+        rows = [_make_row(left_xyz=(0.1 + 0.01 * i, 0.2, 0.3), right_xyz=(0.4 + 0.05 * i, -0.2, 0.3),
+                          left_g=1.0, right_g=0.2) for i in range(5)]
+        targets = dict(right=dict(ee_pose=[0.4, -0.2, 0.3, 1.0, 0.0, 0.0, 0.0], ee_joint_state=[1.0]))
+        clamped, stats = clamp_passive_arms(rows, ["right"], targets)
+        self.assertEqual(stats["locked_arms"], ["right"])
+        self.assertEqual(stats["clamped_rows"], 5)
+        self.assertAlmostEqual(stats["max_suppressed_pos_delta_m"], 0.20, places=5)
+        self.assertAlmostEqual(stats["max_suppressed_gripper_delta"], 0.80, places=5)
+        for idx, row in enumerate(clamped):
+            self.assertEqual(row["right_ee_pose"], targets["right"]["ee_pose"])
+            self.assertEqual(row["right_ee_joint_state"], [1.0])
+            self.assertAlmostEqual(row["left_ee_pose"][0], 0.1 + 0.01 * idx, places=6)
+        action = dict(
+            type="EEChunkAction", frame_id=FRAME_ID, pose_convention=EE_CHUNK_POSE_CONVENTION,
+            actions=clamped, locked_arms=["right"], locked_arm_targets=targets,
+            policy_provenance=dict(generator="test"),
+        )
+        self.assertEqual(len(validate_ee_chunk(action)), 5)
+        with self.assertRaises(ValueError):
+            validate_ee_chunk(dict(action, locked_arms=["middle"]))
+
+    def test_confidence_signals_calibration_replan_health_and_adaptive_monitor(self):
+        # Calibration identity at T=1, b=0; Temperature scaling T=5.30 compresses extreme logits cleanly:
+        self.assertEqual(calibrate_probability(0.73), 0.73)
+        p_t53 = calibrate_probability(0.95, temperature=5.30, logit_bias=0.0)
+        self.assertGreater(p_t53, 0.55)
+        self.assertLess(p_t53, 0.70)
+        # Capped remaining_steps:
+        self.assertEqual(compute_mc_remaining_steps(200, 1800, mode="native"), 1800)
+        self.assertEqual(compute_mc_remaining_steps(200, 1800, mode="call_budget_capped", cap=500), 200)
+        self.assertEqual(compute_mc_remaining_steps(900, 1800, mode="call_budget_capped", cap=500), 500)
+        # Dynamic replan (24 -> 14 on ik>=2, calibrated_p<0.45, or inter-chunk vel flip):
+        self.assertEqual(select_replan_steps(24, 100, dynamic_min_steps=14, calibrated_p=0.8, soft_warn_p=0.45), 24)
+        self.assertEqual(select_replan_steps(24, 100, dynamic_min_steps=14, calibrated_p=0.35, soft_warn_p=0.45), 14)
+        self.assertEqual(select_replan_steps(24, 100, dynamic_min_steps=14, last_chunk_ik_failed=2), 14)
+        self.assertEqual(select_replan_steps(24, 100, dynamic_min_steps=14, last_chunk_vel_flip=True), 14)
+        # Stall, vel reversal, tracking residual, aperture_slip (cmd_end <= 0.80), empty_close, & S3b p_hazard:
+        stalled_rows = [_make_row(left_xyz=(0.1, 0.2, 0.3), left_g=0.55) for _ in range(16)]
+        state_before = dict(arms=dict(left=dict(gripper=dict(opening_normalized=0.45))))
+        state_after = dict(arms=dict(left=dict(
+            ee_pose=dict(position_m=[0.125, 0.2, 0.3]),  # 25 mm tracking residual > 14 mm
+            gripper=dict(opening_normalized=0.01),
+        )))
+        health = assess_chunk_health(
+            stalled_rows, ["left"],
+            chunk_ik=dict(left=dict(failed_steps=5, max_consecutive_failed_steps=4)),
+            robot_state_before=state_before, robot_state_after=state_after,
+            q_raw=0.20, q_start_raw=0.85,
+        )
+        self.assertIn("ee_stall_3cm", health["hazard_flags"])
+        self.assertIn("ee_tracking_residual", health["hazard_flags"])
+        self.assertIn("ik_stress", health["hazard_flags"])
+        self.assertIn("aperture_slip", health["hazard_flags"])
+        self.assertGreater(health["p_hazard"], 0.22)
+        # Velocity reversal detection across consecutive chunks:
+        fwd_rows = [_make_row(left_xyz=(0.1 + 0.01 * i, 0.2, 0.3)) for i in range(8)]
+        rev_rows = [_make_row(left_xyz=(0.17 - 0.01 * i, 0.2, 0.3)) for i in range(8)]
+        h_fwd = assess_chunk_health(fwd_rows, ["left"])
+        h_rev = assess_chunk_health(rev_rows, ["left"], prev_end_vel=h_fwd["end_velocities"])
+        self.assertTrue(h_rev["inter_chunk_vel_reversal"])
+        self.assertIn("inter_chunk_vel_reversal", h_rev["hazard_flags"])
+        # Adaptive monitor: skips below min_takeover_steps when healthy, wakes immediately on ik_stress or p_hazard>=0.22:
+        run_healthy, reason_h = should_run_adaptive_monitor(
+            chunks_since_check=1, every=2, steps=24, min_takeover_steps=48, budget=200,
+            chunk_health=dict(hazard_flags=[], p_hazard=0.05), max_skip_chunks=4, supervision_mode="adaptive")
+        self.assertFalse(run_healthy)
+        self.assertEqual(reason_h, "below_min_takeover_steps")
+        run_ik, reason_ik = should_run_adaptive_monitor(
+            chunks_since_check=1, every=2, steps=24, min_takeover_steps=48, budget=200,
+            chunk_health=dict(hazard_flags=["ik_stress"], p_hazard=0.35), max_skip_chunks=4, supervision_mode="adaptive")
+        self.assertTrue(run_ik)
+        self.assertIn("ik_stress", reason_ik)
+        run_phaz, reason_ph = should_run_adaptive_monitor(
+            chunks_since_check=1, every=2, steps=72, min_takeover_steps=48, budget=200,
+            chunk_health=dict(hazard_flags=[], p_hazard=0.28), max_skip_chunks=4, supervision_mode="adaptive")
+        self.assertTrue(run_phaz)
+        self.assertIn("p_hazard=0.28", reason_ph)
+
+    def test_progress_monitor_goal_aware_and_reasoning_effort_fallback(self):
+        prompt = sequence_prompt(dict(task_instruction="Stack blocks.", instruction="Place block on plate.",
+                                      steps=48, budget=200, cameras=("cam_head",), goal_aware=True))
+        self.assertIn("PHYSICAL SUBGOAL ACHIEVEMENT", prompt)
+        self.assertIn("NEVER return done merely because the gripper opened", prompt)
+
+        seen_payloads = []
+        class FakeResp:
+            def read(self):
+                return json.dumps(dict(choices=[dict(message=dict(content='{"verdict":"normal","confidence":0.9,"reason":"ok"}'))])).encode()
+
+        def fake_urlopen(req, timeout=None):
+            payload = json.loads(req.data.decode())
+            seen_payloads.append(payload)
+            if "reasoning_effort" in payload:
+                raise urllib.error.HTTPError(req.full_url, 400, "Bad Request", {}, io.BytesIO(b"unsupported"))
+            return FakeResp()
+
+        monitor = GptProgressMonitor("http://127.0.0.1:9/v1", "k", "gpt-6.2-sol", retries=1,
+                                     reasoning_effort="low", max_tokens=200, goal_aware=True)
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            res = monitor.check(dict(task_instruction="T", instruction="I", steps=48, budget=200),
+                                dict(cam_head=b"\xff\xd8\xff\xe0test"))
+        self.assertEqual(res["verdict"], "normal")
+        self.assertEqual(len(seen_payloads), 2)
+        self.assertEqual(seen_payloads[0]["reasoning_effort"], "low")
+        self.assertEqual(seen_payloads[0]["max_tokens"], 200)
+        self.assertNotIn("reasoning_effort", seen_payloads[1])
+
+    def test_zero_step_mc_rejection_is_rejected_without_redundant_observation_and_uses_capped_steps(self):
+        class CappedPolicy(FakePolicy):
+            def __init__(self, scores):
+                super().__init__()
+                self.scores = iter(scores)
+                self.rem = []
+
+            def infer(self, capture_paths, instruction, task_instruction=None, task_levels=None, *, mc_remaining_steps, mc_prompt=None):
+                self.rem.append(mc_remaining_steps)
+                return dict(super().infer(capture_paths, instruction), q_l2=next(self.scores))
+
+        policy = CappedPolicy([0.15])
+        harness, robot = self.harness(temporary(self), policy, wall_oss=dict(
+            adapter="atom", replan_steps=24, atom_mc_min_probability=0.5,
+            atom_mc_remaining_steps_mode="call_budget_capped", atom_mc_remaining_steps_cap=500,
+            atom_mc_calibration_temperature=1.2, atom_mc_calibration_bias=-0.1,
+        ))
+        robot.step_limit = 2000
+        resp = self.delegate(harness, instruction="Grasp mug.", max_policy_steps=160)
+        receipt = resp.data["receipt"]
+        self.assertEqual(receipt["status"], "rejected")
+        self.assertEqual(receipt["stop_reason"], "atom_low_confidence")
+        self.assertEqual(receipt["policy_steps_used"], 0)
+        # Capped to call budget (160) rather than episode budget (2000)!
+        self.assertEqual(policy.rem, [160])
+        # No redundant observation/images attached on 0-step MC rejection:
+        self.assertEqual(len(resp.content), 1)
+        self.assertIn("calibrated_first", receipt["atom_mc"])
+        self.assertIn("risk_factors", receipt["atom_mc"])
+
+    def test_manual_action_epoch_invalidates_episode_key(self):
+        policy = FakePolicy()
+        harness, _ = self.harness(temporary(self), policy, wall_oss=dict(
+            adapter="atom", atom_memory="episode", atom_invalidate_memory_on_manual_action=True,
+        ))
+        key0 = delegation.episode_key(harness, harness.config.wall_oss)
+        harness.manual_action_epoch += 1
+        key1 = delegation.episode_key(harness, harness.config.wall_oss)
+        self.assertNotEqual(key0, key1)
+        self.assertTrue(key1.endswith("-m1"))
+
+    def test_synergy_v3_config_schema_passive_lock_and_no_episode_ban(self):
+        cfg_path = Path(__file__).resolve().parents[1] / "configs" / "atom-synergy-v3.json"
+        doc = json.loads(cfg_path.read_text())
+        # Fill dummy server/monitor URLs for validation (public config ships without host endpoints):
+        doc["wall_oss"]["server_url"] = "ws://127.0.0.1:8765"
+        doc["wall_oss"]["monitor_base_url"] = "http://127.0.0.1:8000/v1"
+        doc["wall_oss"]["monitor_key_file"] = "/tmp/dummy.env"
+        cfg = Config.from_dict(doc)
+        self.assertTrue(cfg.wall_oss.atom_synergy)
+        self.assertTrue(cfg.wall_oss.atom_lock_passive_arm)
+        self.assertEqual(cfg.wall_oss.atom_l1_post_close_steps, 24)
+        self.assertFalse(cfg.wall_oss.atom_l1_physical_close_check)
+        self.assertFalse(cfg.model.native_memories)
+        self.assertFalse(cfg.features.task_plan_required)
+        self.assertEqual(cfg.features.tool_catalog_profile, "layered_v1")
+        self.assertEqual(cfg.features.actor_payload_profile, "lean_v2")
+
+        # Validate synergy ToolSpec schema, examples, and absence of DwholeStepNR episode-wide ban:
+        registry = create_registry((), runtime=cfg)
+        spec = registry.spec("robot_policy_delegate", role="actor")
+        desc = spec.definition["description"]
+        self.assertNotIn("for the rest of the episode do steps like it yourself", desc)
+        self.assertIn("coarse_handoff", desc)
+        self.assertIn("lock_passive_arm", desc)
+        self.assertIn("atom_low_confidence", desc)
+        for ex in spec.definition["inputSchema"]["examples"]:
+            registry.validate("robot_policy_delegate", ex, role="actor")
+
+        # Execute a synergy call with 1 active arm and 1 idle arm -> passive arm locked transparently!
+        class SwingingPolicy(GripperPolicy):
+            def infer(self, capture_paths, instruction, task_instruction=None, task_levels=None):
+                res = super().infer(capture_paths, instruction, task_instruction, task_levels)
+                # Inject a huge 0.25 m sympathetic swing on the idle right arm:
+                for row in res["actions"]:
+                    row["right_ee_pose"] = [0.65, -0.2, 0.3, 1.0, 0.0, 0.0, 0.0]
+                return res
+
+        policy = SwingingPolicy([(closing(5), [1.0] * 32)])
+        harness, robot = self.harness(temporary(self), policy, wall_oss=dict(
+            GRIP, atom_synergy=True, atom_lock_passive_arm=True,
+            atom_l1_post_close_steps=0, atom_l1_physical_close_check=False,
+            monitor_min_takeover_steps=48, monitor_adaptive=True, atom_kinematic_stall_guard=True,
+        ))
+        harness.tool_registry = create_registry((), runtime=harness)
+        harness.delegate_monitor = FakeMonitor([])
+        # Populate robot_state link6 poses so fallback lock targets exist in FakeRobot:
+        resp = self.delegate(
+            harness, call="syn1", sub_task=SUB, left_arm_motion=GRASP,
+            **ends("close"), delegation_mode="coarse_handoff", lock_passive_arm=True, supervision_mode="adaptive",
+        )
+        receipt = resp.data["receipt"]
+        self.assertEqual(receipt["stop_reason"], "motions_done")
+        self.assertIn("kinematic_health", receipt)
+
+
+if __name__ == "__main__":
+    unittest.main()

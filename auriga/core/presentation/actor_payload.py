@@ -82,14 +82,69 @@ def _raw_frame_id(value):
     return isinstance(value, str) and _RAW_FRAME_ID.match(value) is not None
 
 
-def lean_v2_display(value, *, tool=None, top=True):
-    """lean_v2 display copy: 6-decimal floats, without worker frame IDs or empty residues.
+_WITNESS_SUMMARY_KEYS = ("kind", "trajectory_sample_index", "link_names", "penetration_m",
+                         "distance_m", "clearance_m", "pair", "sphere_indices")
+_MAX_INLINE_COLLISION_WITNESSES = 3
+_MAX_INLINE_TRAJECTORY_SAMPLES = 3
+
+
+def _compact_witness_entry(item):
+    if not isinstance(item, dict):
+        return item
+    compact = {key: item[key] for key in _WITNESS_SUMMARY_KEYS if key in item}
+    return compact if compact else item
+
+
+def _compact_samples_section(section, worst_step=None, limit=_MAX_INLINE_TRAJECTORY_SAMPLES):
+    if not isinstance(section, dict):
+        return section
+    samples = section.get("samples")
+    if not isinstance(samples, list) or len(samples) <= limit:
+        return section
+    keep_indices = [0]
+    if worst_step is not None and limit >= 3:
+        for index, sample in enumerate(samples):
+            if isinstance(sample, dict) and sample.get("native_step") == worst_step:
+                if index not in keep_indices:
+                    keep_indices.append(index)
+                break
+    last_index = len(samples) - 1
+    if last_index not in keep_indices:
+        keep_indices.append(last_index)
+    kept = [samples[index] for index in keep_indices]
+    updated = dict(section, samples=kept)
+    updated["samples_total"] = len(samples)
+    updated["samples_omitted_count"] = len(samples) - len(kept)
+    return updated
+
+
+def lean_v2_display(value, *, tool=None, top=True, store=None):
+    """lean_v2 display copy: 6-decimal floats, without worker frame IDs, empty residues,
+    or bulky archived witness/trajectory arrays.
 
     Applied after presentation to actor tool-reply parts only. Typed data,
     program replies, exact trace reads and detail='full' keep original values.
     """
     if isinstance(value, dict):
         result = {}
+        witnesses_ref = value.get("collision_model_witnesses_ref")
+        raw_witnesses = value.get("collision_model_witnesses")
+        offload_witnesses = False
+        if isinstance(raw_witnesses, list) and len(raw_witnesses) > _MAX_INLINE_COLLISION_WITNESSES:
+            if not (isinstance(witnesses_ref, str) and witnesses_ref) and store is not None:
+                try:
+                    from ..contracts import canonical
+                    witnesses_ref = store.put_artifact(
+                        canonical(dict(collision_model_witnesses=raw_witnesses)).encode(),
+                        "planner_collision_witnesses", "application/json", access_scope="actor")
+                except Exception:
+                    witnesses_ref = None
+            offload_witnesses = isinstance(witnesses_ref, str) and bool(witnesses_ref)
+
+        is_traj_feedback = isinstance(value.get("trajectory_feedback_ref"), str) and bool(value.get("trajectory_feedback_ref"))
+        worst_step = (value.get("measured_command_error", {}).get("native_step")
+                      if is_traj_feedback and isinstance(value.get("measured_command_error"), dict) else None)
+
         for key, item in value.items():
             if isinstance(key, str) and key.endswith("frame_id") and _raw_frame_id(item):
                 continue
@@ -100,15 +155,34 @@ def lean_v2_display(value, *, tool=None, top=True):
                 continue
             if top and tool in {"program_run", "program_status"} and key in _PROGRAM_DESCRIPTION_PROSE:
                 continue
-            item = lean_v2_display(item, tool=tool, top=False)
+            if offload_witnesses and key == "collision_model_witnesses":
+                top_witnesses = [_compact_witness_entry(entry) for entry in raw_witnesses[:_MAX_INLINE_COLLISION_WITNESSES]]
+                result[key] = lean_v2_display(top_witnesses, tool=tool, top=False, store=store)
+                continue
+            if is_traj_feedback and key in {"measured", "planned"} and isinstance(item, dict):
+                item = _compact_samples_section(item, worst_step=worst_step, limit=_MAX_INLINE_TRAJECTORY_SAMPLES)
+            elif is_traj_feedback and key == "unexecuted_candidates" and isinstance(item, list):
+                item = [_compact_samples_section(candidate, worst_step=None, limit=2)
+                        if isinstance(candidate, dict) else candidate for candidate in item]
+            item = lean_v2_display(item, tool=tool, top=False, store=store)
             if key in {"camera_calibration", "camera_pose_sample"} and isinstance(item, dict) and isinstance(item.get("cameras"), dict):
                 # Referenced intrinsics or a removed frame ID can leave an empty camera entry.
                 cameras = {name: camera for name, camera in item["cameras"].items() if camera != {}}
                 item = dict(item, cameras=cameras) if cameras else {k: v for k, v in item.items() if k != "cameras"}
             result[key] = item
+        if offload_witnesses:
+            result["collision_model_witnesses_ref"] = witnesses_ref
+            result["collision_model_witness_count"] = max(
+                len(raw_witnesses),
+                result.get("collision_model_witness_count") if isinstance(result.get("collision_model_witness_count"), int) else 0)
+            result["collision_model_witnesses_omitted_count"] = len(raw_witnesses) - _MAX_INLINE_COLLISION_WITNESSES
+            result.setdefault(
+                "detail_access",
+                "Full collision_model_witnesses archived in collision_model_witnesses_ref "
+                "(read via detail='full' or program_run).")
         return result
     if isinstance(value, list):
-        return [lean_v2_display(item, tool=tool, top=False) for item in value]
+        return [lean_v2_display(item, tool=tool, top=False, store=store) for item in value]
     if type(value) is float:
         return _display_float(value)
     return value
