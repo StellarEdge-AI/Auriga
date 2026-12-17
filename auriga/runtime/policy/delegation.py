@@ -183,9 +183,32 @@ def _request(args, settings, native_remaining=None):
                 if isinstance(val, bool) or not isinstance(val, (int, float)) or not 0.0 <= float(val) <= 1.0:
                     raise ValueError("invalid_min_confidence: expected a number in [0.0, 1.0]")
                 request["min_confidence"] = float(val)
+        points = _grasp_points(args, settings, request)
+        if points:
+            request["grasp_points"] = points
     elif any(args.get(name) is not None for name in atom_levels.FIELDS) or args.get("omit_global_task") is not None:
         raise ValueError("task_level_fields_unavailable_at_this_gate")
     return request
+
+
+def _grasp_points(args, settings, request):
+    """wall_oss.atom_grasp_snap != off: {side: [x, y, z]} from left_grasp_point_m / right_grasp_point_m, each only for an
+    arm whose first motion ends on close. Refused when the setting is off."""
+    given = {side: args.get(f"{side}_grasp_point_m") for side in ("left", "right")}
+    given = {side: value for side, value in given.items() if value is not None}
+    if not given:
+        return {}
+    if getattr(settings, "atom_grasp_snap", "off") == "off":
+        raise ValueError("grasp_point_unavailable_at_this_setting: leave left_grasp_point_m / right_grasp_point_m out")
+    points = {}
+    for side, value in given.items():
+        if (not isinstance(value, list) or len(value) != 3
+                or not all(isinstance(v, (int, float)) and not isinstance(v, bool) and abs(v) < 3 for v in value)):
+            raise ValueError(f"invalid_{side}_grasp_point_m: expected [x, y, z] in metres")
+        if request.get(f"{side}_arm_ends_on") != "close":
+            raise ValueError(f"invalid_{side}_grasp_point_m: only for an arm whose first motion ends on close")
+        points[side] = [float(v) for v in value]
+    return points
 
 
 def _stored(harness, delegation_id):
@@ -642,6 +665,9 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
     # the brake tail at the hand-back; fusion records stay on the observer side.
     fusion_mode = getattr(settings, "fusion_mode", "off") if atom else "off"
     last_predicted, last_executed, fusion = None, 0, None
+    # wall_oss.atom_grasp_snap: the actor's grasp centres for the first motion (public["grasp_points"]).
+    snap_mode = getattr(settings, "atom_grasp_snap", "off") if atom else "off"
+    grasp_points = public.get("grasp_points") or {}
 
     def start_motion():
         """Begin item ``motion_index``: its declared end events and, for a hold item, the hold record."""
@@ -887,6 +913,23 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
                     cut = min(event["settled_row"] + 1, len(rows))
                     rows = rows[:cut]
                     event = dict(event, motion=motion_index + 1)
+            snap = None
+            if snap_mode != "off" and grasp_points and motion_index == 0 and post_close is None and hold_start is None:
+                # wall_oss.atom_grasp_snap: shift the active arm's rows of the first motion towards the actor's grasp
+                # point, before the passive-arm lock below (which clamps only the idle arm).
+                snap = []
+                near = float(getattr(settings, "atom_grasp_snap_near_m", 0.0))
+                for side, point in grasp_points.items():
+                    shifted, info = trajectory_fusion.snap_rows(
+                        prediction["actions"], rows, side, point,
+                        max_shift=float(getattr(settings, "atom_grasp_snap_max_shift_m", trajectory_fusion.SNAP_MAX_SHIFT_M)))
+                    # wall_oss.atom_grasp_snap_near_m: only when the predicted grasp row is already that close.
+                    gated = near > 0 and info["delta_norm_m"] > near
+                    info["gated_out"] = gated
+                    info["executed"] = snap_mode == "exec" and not gated
+                    if info["executed"]:
+                        rows = shifted
+                    snap.append(info)
             locked_arms_chunk = []
             locked_targets_chunk = {}
             if lock_passive and current is not None and isinstance(current.get("atom"), dict):
@@ -953,7 +996,8 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
                 **({"post_close": True} if post_close is not None else {}),
                 **({"q_l2": q} if threshold is not None else {}),
                 **({"ode_vel_cv": round(ode_cv, 5)} if ode_cv is not None else {}),
-                **({"passive_arm_lock": chunk_lock_stats} if chunk_lock_stats is not None else {})))
+                **({"passive_arm_lock": chunk_lock_stats} if chunk_lock_stats is not None else {}),
+                **({"grasp_snap": snap} if snap else {})))
             executed = receipt.get("executed_native_steps")
             if type(executed) is int and executed >= 0:
                 steps += executed

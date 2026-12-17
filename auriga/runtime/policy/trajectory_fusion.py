@@ -128,3 +128,53 @@ def brake_rows(predicted, executed, k=4):
 
 def brake_applies(mode, stop_reason):
     return mode in ("shadow", "exec") and stop_reason in BRAKE_STOP_REASONS
+
+
+# Grasp snap (wall_oss.atom_grasp_snap): link6 is TCP_OFFSET_M behind the grasp centre along the gripper's +x axis.
+TCP_OFFSET_M = 0.1501
+SNAP_MAX_SHIFT_M = 0.10
+
+
+def _rotate(q, v):
+    """Rotate v by the unit quaternion q = (w, x, y, z)."""
+    w, x, y, z = q
+    return [(1 - 2 * (y * y + z * z)) * v[0] + 2 * (x * y - z * w) * v[1] + 2 * (x * z + y * w) * v[2],
+            2 * (x * y + z * w) * v[0] + (1 - 2 * (x * x + z * z)) * v[1] + 2 * (y * z - x * w) * v[2],
+            2 * (x * z - y * w) * v[0] + 2 * (y * z + x * w) * v[1] + (1 - 2 * (x * x + y * y)) * v[2]]
+
+
+def grasp_row(predicted, side):
+    """(k, source): the row where the policy's gripper command starts closing (< 0.8 after >= 0.9), else the last row."""
+    armed = False
+    for k, row in enumerate(predicted):
+        g = float(row[side + "_ee_joint_state"][0])
+        if g >= 0.9:
+            armed = True
+        elif armed and g < 0.8:
+            return k, "predicted_close"
+    return len(predicted) - 1, "last_row"
+
+
+def snap_rows(predicted, rows, side, grasp_point, max_shift=SNAP_MAX_SHIFT_M):
+    """Shift the ``side`` arm positions of ``rows`` (a prefix of the predicted chunk) so that the predicted grasp row k
+    reaches the actor's grasp centre ``grasp_point``: row i moves by min(1, i / k) * delta, with delta = (link6 target
+    for that grasp centre at row k's orientation) - (row k's link6), capped at ``max_shift`` metres. Orientation and
+    gripper commands are unchanged. Returns (new rows, info)."""
+    k, source = grasp_row(predicted, side)
+    pose = predicted[k][side + "_ee_pose"]
+    q = _normalize([float(v) for v in pose[3:7]])
+    offset = _rotate(q, [TCP_OFFSET_M, 0.0, 0.0])
+    target = [float(grasp_point[i]) - offset[i] for i in range(3)]
+    delta = [target[i] - float(pose[i]) for i in range(3)]
+    norm = math.sqrt(sum(d * d for d in delta))
+    scale = min(1.0, max_shift / norm) if norm > 0 else 1.0
+    applied = [d * scale for d in delta]
+    out = []
+    for i, row in enumerate(rows):
+        weight = 1.0 if k == 0 else min(1.0, i / k)
+        new = dict(row)
+        p = list(row[side + "_ee_pose"])
+        new[side + "_ee_pose"] = [p[j] + weight * applied[j] for j in range(3)] + p[3:7]
+        out.append(new)
+    return out, dict(arm=side, k=k, k_source=source, delta_m=delta, delta_norm_m=norm, applied_m=applied,
+                     capped=scale < 1.0, grasp_point=[float(v) for v in grasp_point])
