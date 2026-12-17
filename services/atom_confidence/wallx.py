@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+import math
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -152,8 +153,18 @@ def integrate_flow(solver, velocity, action, times, *, cached):
         action = _entering_action(state, action, times, route)
         grid = grid[-2:]
     trajectory = solver(velocity, action, grid, method="euler")
-    if state is not None and state["keep_entering"]:
-        _entering_action(state, trajectory[-2], times, route)
+    if state is not None:
+        if state["keep_entering"]:
+            _entering_action(state, trajectory[-2], times, route)
+        if state["replay_flow"] is None and torch.is_tensor(trajectory) and trajectory.ndim == 4 and trajectory.shape[0] >= 3:
+            # Zero-cost K=1 ODE velocity curvature on the 20 active/passive arm+gripper DOFs (0 ms extra GPU forward).
+            arm_traj = trajectory[:, 0, :, :min(20, trajectory.shape[-1])].detach().float()
+            vels = (arm_traj[1:] - arm_traj[:-1]) * 10.0
+            v_mean = vels.mean(dim=0, keepdim=True)
+            denom = vels.pow(2).mean().sqrt().item()
+            cv = (vels - v_mean).pow(2).mean().sqrt().item() / (denom + 1e-6)
+            if math.isfinite(cv):
+                state["ode_vel_cv"] = float(cv)
     return trajectory
 
 
@@ -247,7 +258,11 @@ def score_response(response, judge, expert, capture):
     q = logit.sigmoid().item()
     if not 0 <= q <= 1:
         raise ValueError("non-finite Atom MC probability")
-    return {**response, "q_l2": q}
+    out = {**response, "q_l2": q}
+    ode_vel_cv = capture.get("ode_vel_cv")
+    if isinstance(ode_vel_cv, float) and math.isfinite(ode_vel_cv):
+        out["ode_vel_cv"] = ode_vel_cv
+    return out
 
 
 def infer_with_judge(infer, observation, judge, expert):
