@@ -1,5 +1,7 @@
 # Atom 的 L2 Monte Carlo Judge
 
+深圳无 KV 标量训练使用[统一训练入口](JIL.zh-CN.md)。`--mode mc` 复用下文 `train.py` 的原始 MC 循环，`--mode self` 和 `--mode cross` 使用 JiL 训练。EMA 可用 `--use-ema` 或 `--no-ema` 独立控制。原 `train.py` 命令行保持原有用法。
+
 当前采集、训练和测试统一使用 **bjgpu + Atom 100k**：
 `oss://stellaredge-bj/jinjing/ckpt/20261113_atoms_base_gpt_61_sol_relabeled_50k-continue100k/118_100000/`，
 北京挂载路径为 `/oss/jinjing/ckpt/20261113_atoms_base_gpt_61_sol_relabeled_50k-continue100k/118_100000/`。
