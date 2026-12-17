@@ -219,6 +219,76 @@ class AtomBridgeCheck(unittest.TestCase):
             finally:
                 policy.close()
 
+    def test_stdio_bridge_and_atom_session_counterfactual_preserve_memory_and_atom_index(self):
+        left_levels = dict(global_task=NATIVE, sub_task=STEP, atom={"left": "Grasp the red apple.", "right": None})
+        right_levels = dict(global_task=NATIVE, sub_task=STEP, atom={"left": None, "right": "Grasp the red apple."})
+        for recent_mode in ("explicit", "strict"):
+            with self.subTest(recent_mode=recent_mode):
+                server = FakeAtomServer()
+                self.addCleanup(server.close)
+                client = XPolicyLabClient(server.url, evaluation_id="eval-cf", trial_id="trial-cf", timeout_s=5.0)
+                self.addCleanup(client.close)
+                session = AtomSession(client, replan_steps=24, instruction_levels="model_choice",
+                                      recent_mode=recent_mode)
+                session.reset(task_id="classify_objects", context_key="ctx-cf", memory="episode", episode_key="ep-1")
+                session.add_frames([images(0)["cam_head"]], sim_steps=[0], step_ticks=1)
+                session.infer(images(0), STATE, STEP, NATIVE, left_levels, mc_remaining_steps=144, mc_prompt="as_sent")
+                session.add_frames([images(k % 200)["cam_head"] for k in range(1, 73)],
+                                   sim_steps=list(range(1, 73)), step_ticks=1)
+                primary = session.infer(images(1), STATE, STEP, NATIVE, left_levels,
+                                        mc_remaining_steps=144, mc_prompt="as_sent")
+                snap_before = (
+                    session.clock, session.atom_index, list(session.atom_starts), session.inferences,
+                    sorted(session.frames.keys()), session.short_term, session.stride, session.atom_key,
+                )
+                primary_obs = server.observations[-1]
+                cf = session.infer(images(1), STATE, STEP, NATIVE, right_levels,
+                                   mc_remaining_steps=144, mc_prompt="as_sent", counterfactual=True)
+                snap_after = (
+                    session.clock, session.atom_index, list(session.atom_starts), session.inferences,
+                    sorted(session.frames.keys()), session.short_term, session.stride, session.atom_key,
+                )
+                cf_obs = server.observations[-1]
+                self.assertEqual(server.errors, [])
+                self.assertTrue(cf["counterfactual"])
+                self.assertEqual(snap_before, snap_after)
+                self.assertEqual((cf_obs["sim_frame"], cf_obs["atom_index"]),
+                                 (primary_obs["sim_frame"], primary_obs["atom_index"]))
+                self.assertEqual([f["sim_frame"] for f in cf_obs["atom_memory_v1"]["recent"]],
+                                 [f["sim_frame"] for f in primary_obs["atom_memory_v1"]["recent"]])
+                self.assertEqual([f["sim_frame"] for f in cf_obs["atom_memory_v1"]["atoms"]],
+                                 [f["sim_frame"] for f in primary_obs["atom_memory_v1"]["atoms"]])
+                self.assertEqual(cf_obs["atom_task"], right_levels["atom"])
+                session.add_frames([images(k % 200)["cam_head"] for k in range(73, 97)],
+                                   sim_steps=list(range(73, 97)), step_ticks=1)
+                nxt = session.infer(images(2), STATE, STEP, NATIVE, right_levels,
+                                    mc_remaining_steps=120, mc_prompt="as_sent")
+                self.assertEqual(server.errors, [])
+                self.assertEqual((nxt["sim_frame"], nxt["atom_index"]), (96, primary["atom_index"]))
+
+        # Also exercise counterfactual=True over the stdio subprocess bridge (XPolicyLabProcessPolicy):
+        server = FakeAtomServer()
+        self.addCleanup(server.close)
+        with tempfile.TemporaryDirectory() as directory:
+            policy = XPolicyLabProcessPolicy(server.url, python=sys.executable, timeout_s=5, replan_steps=24,
+                                             log_path=Path(directory) / "client.log", adapter="atom",
+                                             instruction_levels="model_choice")
+            try:
+                policy.reset(task_id="classify_objects", context_key="ctx-cf-proc", memory="episode", episode_key="ep-p")
+                first = write_capture(directory, "first", [images(0)["cam_head"]])
+                p0 = policy.infer([first], STEP, NATIVE, task_levels=left_levels, mc_remaining_steps=144, mc_prompt="as_sent")
+                p_cf = policy.infer([first], STEP, NATIVE, task_levels=right_levels, mc_remaining_steps=144,
+                                    mc_prompt="as_sent", counterfactual=True)
+                self.assertTrue(p_cf["counterfactual"])
+                self.assertEqual((p_cf["sim_frame"], p_cf["atom_index"]), (p0["sim_frame"], p0["atom_index"]))
+                self.assertEqual(server.observations[-1]["atom_task"], right_levels["atom"])
+                chunk = write_capture(directory, "chunk", [images(3)["cam_head"]] * 24)
+                p1 = policy.infer([chunk], STEP, NATIVE, task_levels=right_levels, mc_remaining_steps=120, mc_prompt="as_sent")
+                self.assertEqual((p1["sim_frame"], p1["atom_index"]), (24, p0["atom_index"]))
+                self.assertEqual(server.errors, [])
+            finally:
+                policy.close()
+
 
 if __name__ == "__main__":
     unittest.main()

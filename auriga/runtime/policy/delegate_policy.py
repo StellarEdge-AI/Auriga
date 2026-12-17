@@ -143,9 +143,11 @@ class XPolicyLabProcessPolicy:
         return self._exchange(request, "reset", self.timeout_s + 10)
 
     def infer(self, capture_paths, instruction, task_instruction=None, task_levels=None, *, mc_remaining_steps=None,
-              mc_prompt=None):
+              mc_prompt=None, counterfactual=False):
         """``task_instruction`` (the episode's native task text) is forwarded only when given (Atom L3);
-        ``task_levels`` (Atom model_choice: global_task, sub_task, atom) only when given."""
+        ``task_levels`` (Atom model_choice: global_task, sub_task, atom) only when given.
+        ``counterfactual=True`` (Atom only) probes an alternate prompt at the current frame without mutating
+        client-side atom_memory / atom_index / frame-buffer state."""
         request = dict(op="infer", capture_paths=[str(path) for path in capture_paths], instruction=instruction)
         if task_instruction is not None:
             request["task_instruction"] = task_instruction
@@ -156,6 +158,8 @@ class XPolicyLabProcessPolicy:
         if mc_prompt is not None:
             # wall_oss.atom_mc_prompt = as_sent only (l2_only requests carry no mc_prompt key).
             request["mc_prompt"] = mc_prompt
+        if counterfactual:
+            request["counterfactual"] = True
         return self._exchange(request, "inference_completed", self.timeout_s + 10)
 
     def add_tail_frames(self, capture_paths):

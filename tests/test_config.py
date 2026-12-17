@@ -1161,7 +1161,11 @@ class RoboColiseumSharedFieldSnapshotTests(unittest.TestCase):
                ('wall_oss', 'atom_kinematic_stall_guard'), ('wall_oss', 'monitor_min_takeover_steps'),
                ('wall_oss', 'monitor_adaptive'), ('wall_oss', 'monitor_max_skip_chunks'),
                ('wall_oss', 'monitor_goal_aware'), ('wall_oss', 'monitor_reasoning_effort'),
-               ('wall_oss', 'monitor_max_tokens'))
+               ('wall_oss', 'monitor_max_tokens'),
+               ('wall_oss', 'atom_synergy_v4'), ('wall_oss', 'atom_arm_arbitration'),
+               ('wall_oss', 'atom_arm_conflict_min_disp_m'), ('wall_oss', 'atom_arm_conflict_ratio'),
+               ('wall_oss', 'atom_empty_close_retry_max'), ('wall_oss', 'atom_empty_close_lift_m'),
+               ('wall_oss', 'atom_adaptive_budget_multiplier'))
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()

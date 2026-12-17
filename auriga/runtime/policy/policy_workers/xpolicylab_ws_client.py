@@ -536,6 +536,7 @@ class AtomSession:
         self.call_frames = 0
         self.handback = None        # explicit mode: clock where a continued call handed the robot back (one start)
         self.step_ticks = None      # explicit mode: simulator ticks per frame id of the latest capture (None: 1)
+        self._last_infer_snapshot = None  # non-mutating counterfactual probe snapshot of the latest normal infer
 
     def reset(self, *, task_id, context_key=None, memory="delegation", episode_key=None):
         if not isinstance(task_id, str) or not task_id:
@@ -561,6 +562,7 @@ class AtomSession:
         # newer frame before its first inference, the robot moved without the policy and that frame becomes one atom
         # start (see ``infer``; captures without step_ticks keep the gap rule in ``add_frames``).
         self.handback = self.clock if keep else None
+        self._last_infer_snapshot = None
 
     def add_frames(self, heads, sim_steps=None, *, history=False, step_ticks=None):
         """Head frames of executed steps; ``sim_steps`` (native step of each frame) when known.
@@ -737,7 +739,7 @@ class AtomSession:
         return (place(now), [(place(c), c) for c in recent], [(ids[c], c) for c in shown], (place(current), current))
 
     def infer(self, images, state, instruction, task_instruction=None, task_levels=None, *, mc_remaining_steps=None,
-              mc_prompt=None):
+              mc_prompt=None, counterfactual=False):
         import numpy as np
 
         if self.task_id is None or self.clock < 0:
@@ -783,35 +785,81 @@ class AtomSession:
             raise ValueError("policy_server_missing_capability:omit_global_task")
         if omit and not sub_tasks and atom is None:
             raise ValueError("atom_omit_global_task_requires_a_sub_task_or_atom_task")
-        key = task_levels.get("atom_key") if isinstance(task_levels, dict) else None
-        if self.new_call and self.handback is not None and self.step_ticks is not None:
-            # Explicit hand-back start (explicit mode, captures with step_ticks). The call's frames delivered before
-            # its first inference include one newer than the frame the previous call ended on: the robot moved without
-            # the policy, so that last frame starts one atom (the actor's own motion). Nothing is added when the call
-            # starts on that same frame. Evidence (2026-12-05 smoke, organize_table l1): the final chunk's frames never
-            # reached the session, so the third call began with 11 recent frames instead of 15 (control steps 228 and
-            # 232 missing) and the gap-based rule of 0aad5c5 recorded no hand-back start although the actor had moved.
-            # With the final chunk merged at the call end (``add_tail_frames``) the session knows the true last frame.
-            handback, self.handback = self.handback, None
-            if self.clock > handback and self.atom_starts and self.atom_starts[-1] < handback:
-                self.atom_starts.append(handback)
-        if self.new_call or (key is not None and key != self.atom_key):
-            if not self.atom_starts or self.atom_starts[-1] != self.clock:
-                self.atom_starts.append(self.clock)
-            self.atom_index += 1
-            self.new_call, self.atom_key = False, key
-        now, recent, long_term, current = self.plan()
-        if any(clock not in self.frames for _, clock in recent + long_term + [current]):
-            raise ValueError("atom_memory_frames_missing")
-        atoms = [{"sim_frame": i, "face_view": self.frames[c]} for i, c in long_term + [current]]
-        memory = {"version": 1, "atom_index": self.atom_index, "atoms": atoms,
-                  "recent": [{"sim_frame": i, "face_view": self.frames[c]} for i, c in recent]}
-        if self.effective_recent_mode == "explicit":
+        if counterfactual:
+            # Non-mutating counterfactual probe (e.g. Chunk-0 arm-swap arbitration): reuse the exact pre-pruning
+            # memory & atom_index snapshot from the primary inference at this frame without mutating session state.
+            snap = self._last_infer_snapshot
+            if snap is not None:
+                now = snap["now"]
+                atom_idx = snap["atom_index"]
+                atoms = snap["atoms"]
+                recent_payload = snap["recent"]
+                recent_ids = list(snap["recent_ids"])
+                long_term_clocks = list(snap["long_term_clocks"])
+                eff_recent_mode = snap["effective_recent_mode"]
+                ep_continued = snap["continued"]
+            else:
+                if not self.atom_starts:
+                    now = self.clock
+                    atom_idx = max(0, self.atom_index)
+                    if self.clock not in self.frames:
+                        raise ValueError("atom_memory_frames_missing")
+                    atoms = [{"sim_frame": now, "face_view": self.frames[self.clock]}]
+                    recent_payload = []
+                    recent_ids = []
+                    long_term_clocks = []
+                else:
+                    now, recent, long_term, current = self.plan()
+                    if any(clock not in self.frames for _, clock in recent + long_term + [current]):
+                        raise ValueError("atom_memory_frames_missing")
+                    atom_idx = max(0, self.atom_index)
+                    atoms = [{"sim_frame": i, "face_view": self.frames[c]} for i, c in long_term + [current]]
+                    recent_payload = [{"sim_frame": i, "face_view": self.frames[c]} for i, c in recent]
+                    recent_ids = [i for i, _ in recent]
+                    long_term_clocks = [c for _, c in long_term]
+                eff_recent_mode = self.effective_recent_mode
+                ep_continued = self.continued
+        else:
+            key = task_levels.get("atom_key") if isinstance(task_levels, dict) else None
+            if self.new_call and self.handback is not None and self.step_ticks is not None:
+                # Explicit hand-back start (explicit mode, captures with step_ticks). The call's frames delivered before
+                # its first inference include one newer than the frame the previous call ended on: the robot moved without
+                # the policy, so that last frame starts one atom (the actor's own motion). Nothing is added when the call
+                # starts on that same frame. Evidence (2026-12-05 smoke, organize_table l1): the final chunk's frames never
+                # reached the session, so the third call began with 11 recent frames instead of 15 (control steps 228 and
+                # 232 missing) and the gap-based rule of 0aad5c5 recorded no hand-back start although the actor had moved.
+                # With the final chunk merged at the call end (``add_tail_frames``) the session knows the true last frame.
+                handback, self.handback = self.handback, None
+                if self.clock > handback and self.atom_starts and self.atom_starts[-1] < handback:
+                    self.atom_starts.append(handback)
+            if self.new_call or (key is not None and key != self.atom_key):
+                if not self.atom_starts or self.atom_starts[-1] != self.clock:
+                    self.atom_starts.append(self.clock)
+                self.atom_index += 1
+                self.new_call, self.atom_key = False, key
+            now, recent, long_term, current = self.plan()
+            if any(clock not in self.frames for _, clock in recent + long_term + [current]):
+                raise ValueError("atom_memory_frames_missing")
+            atom_idx = self.atom_index
+            atoms = [{"sim_frame": i, "face_view": self.frames[c]} for i, c in long_term + [current]]
+            recent_payload = [{"sim_frame": i, "face_view": self.frames[c]} for i, c in recent]
+            recent_ids = [i for i, _ in recent]
+            long_term_clocks = [c for _, c in long_term]
+            eff_recent_mode = self.effective_recent_mode
+            ep_continued = self.continued
+        memory = {"version": 1, "atom_index": atom_idx, "atoms": atoms, "recent": recent_payload}
+        if eff_recent_mode == "explicit":
             memory["recent_mode"] = "explicit"
+        if not counterfactual:
+            self._last_infer_snapshot = dict(
+                now=now, atom_index=atom_idx, atoms=atoms, recent=recent_payload,
+                recent_ids=recent_ids, long_term_clocks=long_term_clocks,
+                effective_recent_mode=eff_recent_mode, continued=ep_continued,
+            )
         observation = {
             "vision": {camera: {"color": np.ascontiguousarray(images[camera], dtype=np.uint8)} for camera in POLICY_CAMERAS},
             "state": {key: np.asarray(state[key], dtype=np.float64).reshape(-1) for key in STATE_KEYS},
-            "instruction": global_task, "task_id": self.task_id, "sim_frame": now, "atom_index": self.atom_index,
+            "instruction": global_task, "task_id": self.task_id, "sim_frame": now, "atom_index": atom_idx,
             "atom_memory_v1": memory}
         if sub_tasks:
             observation["sub_tasks"] = list(sub_tasks)
@@ -827,7 +875,7 @@ class AtomSession:
         result = self.client.request("infer", {"observation": observation}, step=self.inferences)["payload"]
         elapsed = time.perf_counter() - started
         returned = result.get("atom_memory_v1")
-        if not isinstance(returned, dict) or returned.get("version") != 1 or returned.get("atom_index") != self.atom_index:
+        if not isinstance(returned, dict) or returned.get("version") != 1 or returned.get("atom_index") != atom_idx:
             raise ValueError("atom_infer_must_return_actions_and_atom_memory_v1")
         sent = {item["sim_frame"] for item in atoms}
         ids, count, stride = returned.get("atom_frame_ids"), returned.get("recent_frames"), returned.get("recent_stride")
@@ -850,13 +898,14 @@ class AtomSession:
                 ode_cv = result["atom_mc"].get("ode_vel_cv")
             if type(ode_cv) in (int, float) and math.isfinite(ode_cv):
                 mc_score["ode_vel_cv"] = float(ode_cv)
-        self.short_term, self.stride = count, stride
-        self.inferences += 1
-        # Keep what a later request (clock > now) can still show: the latest atom starts and the recent window.
-        keep = set(self.atom_starts[-(self.capacity + 2):])
-        self.atom_starts = self.atom_starts[-(self.capacity + 2):]
-        oldest = self.clock - count * stride
-        self.frames = {c: image for c, image in self.frames.items() if c in keep or c > oldest}
+        if not counterfactual:
+            self.short_term, self.stride = count, stride
+            self.inferences += 1
+            # Keep what a later request (clock > now) can still show: the latest atom starts and the recent window.
+            keep = set(self.atom_starts[-(self.capacity + 2):])
+            self.atom_starts = self.atom_starts[-(self.capacity + 2):]
+            oldest = self.clock - count * stride
+            self.frames = {c: image for c, image in self.frames.items() if c in keep or c > oldest}
         levels = dict(l3=global_task, l2=list(sub_tasks), l1=atom)
         if omit:
             # The server omits the Global Task line from the model's prompt.
@@ -864,13 +913,14 @@ class AtomSession:
         # Explicit mode: frame ids (sim_frame, recent_frame_ids, long_term_frames) are in units of step_ticks
         # simulator ticks; multiply by it to get the simulator step. Reported since commit 0aad5c5 so that recorded
         # inferences can be audited (before it, recorded ids were ticks while the server stride was control steps).
-        ticks = dict(step_ticks=self.step_ticks or 1) if self.effective_recent_mode == "explicit" else {}
+        ticks = dict(step_ticks=self.step_ticks or 1) if eff_recent_mode == "explicit" else {}
         # wall_oss.atom_long_term_max set: the cap applied to this request (None in strict mode, where it is unused).
         cap = dict(long_term_max=self.effective_long_term_max()) if self.long_term_max is not None else {}
+        cf_flag = dict(counterfactual=True) if counterfactual else {}
         return dict(actions=rows, chunk_length=len(rows), sim_frame=now, inference_seconds=elapsed,
-                    memory_frame_ids=list(ids), recent_frame_ids=[i for i, _ in recent], atom_index=self.atom_index,
-                    long_term_frames=[c for _, c in long_term], episode_continued=self.continued,
-                    recent_mode=self.effective_recent_mode, task_levels=levels, **ticks, **cap, **mc_score)
+                    memory_frame_ids=list(ids), recent_frame_ids=recent_ids, atom_index=atom_idx,
+                    long_term_frames=long_term_clocks, episode_continued=ep_continued,
+                    recent_mode=eff_recent_mode, task_levels=levels, **ticks, **cap, **mc_score, **cf_flag)
 
     def effective_long_term_max(self):
         """The long-term frame cap in force: min(wall_oss.atom_long_term_max, server capacity) in explicit mode; None
@@ -911,20 +961,24 @@ def serve(session, client, lines, emit):
             emit(dict(status="reset", server_instance_id=client.server_instance_id))
         elif operation == "infer":
             images = state = None
+            is_counterfactual = bool(request.get("counterfactual"))
             for path in request["capture_paths"]:
                 # step_ticks travels with every capture (commit 0aad5c5): without it the session compared tick ids
                 # with a control-step stride (2026-12-05 smoke: Recent view empty on 33 of 33 inferences).
                 heads, cap_images, cap_state, sim_steps, step_ticks = load_capture(path, with_step_ticks=True)
                 is_history = cap_images is None or cap_state is None
-                if isinstance(session, AtomSession):
-                    session.add_frames(heads, sim_steps, history=is_history, step_ticks=step_ticks)
-                else:
-                    session.add_frames(heads, sim_steps)
+                if not is_counterfactual:
+                    if isinstance(session, AtomSession):
+                        session.add_frames(heads, sim_steps, history=is_history, step_ticks=step_ticks)
+                    else:
+                        session.add_frames(heads, sim_steps)
                 if not is_history:
                     images, state = cap_images, cap_state
             if images is None:
                 raise ValueError("wallx_infer_requires_a_capture")
             mc = {key: request[key] for key in ("mc_remaining_steps", "mc_prompt") if key in request}
+            if is_counterfactual and isinstance(session, AtomSession):
+                mc["counterfactual"] = True
             emit(dict(status="inference_completed", **session.infer(images, state, request["instruction"],
                                                                      request.get("task_instruction"),
                                                                      request.get("task_levels"), **mc)))

@@ -55,6 +55,7 @@ or an alignment) summarises measured single-object results of the checkpoint "55
 GATE = "atom_levels_v1"
 GATE_L3L2 = "atom_l3l2_v1"
 GATE_L1 = "atom_l1_v1"
+from copy import deepcopy
 
 # Shared by both gates: what the policy reads and how its demonstrations were cut into steps.
 _POLICY_HEAD = ("Hand both arms to a learned visuomotor policy (StellarVLA-Atom). It runs closed-loop from the current "
@@ -681,6 +682,8 @@ def _l1_use(use):
 DELEGATION_MODES = ("whole_step", "coarse_handoff")
 SUPERVISION_MODES = ("adaptive", "every_chunk", "terminal_only")
 MAX_NEXT_MOTIONS_SYNERGY = 6
+MAX_SUBTASK_QUEUE_SYNERGY_V4 = 5
+MAX_COARSE_HANDOFF_MOTIONS_V4 = 2
 
 SYNERGY_TOOL_TEMPLATE = (
     "Delegate a continuous manipulation step or coarse grasp/transport phase to the dual-arm StellarVLA-Atom visuomotor "
@@ -841,9 +844,250 @@ def _render_synergy(steps, every, streak, fraction, memory, global_task, post_cl
     return tool_text, dev_text
 
 
+# -------------- gate atom_l1_v1, wall_oss.atom_synergy_v4 (Cognitive-Physical Decoupling & Autonomous Queue v4)
+SYNERGY_V4_TOOL_TEMPLATE = (
+    "Delegate one manipulation step or an autonomous multi-subtask queue to the dual-arm StellarVLA-Atom visuomotor "
+    "policy (25 Hz native EE pose + gripper chunks). You own high-level cognition and exact 3D terminal precision; Atom "
+    "owns continuous closed-loop physical execution from three-camera RGB and proprioception without reasoning, "
+    "counting, reading, or checking its own end state. "
+    "1) Reason Once, Delegate Execution (omit_global_task=true): whenever a task requires reading text/labels, math or "
+    "counting, size/order comparison, or board rules, solve the cognitive logic in 1 turn yourself, translate each "
+    "physical move into plain object appearance + spatial target (sub_task + arm_motion), and pass "
+    "omit_global_task=true so abstract puzzle/math task wording is hidden from the VLA. "
+    "2) Batch Independent Steps (subtask_queue): when moving, folding, sorting, or sweeping multiple items in sequence, "
+    "queue 2..5 follow-up subtasks in subtask_queue inside a single call instead of waking up between every item; the "
+    "runtime refreshes observations, preserves episodic long-term keyframes, runs MC confidence gating + Chunk-0 arm "
+    "arbitration on each queued subtask, and stops immediately on monitor_takeover, atom_low_confidence, "
+    "passive_arm_conflict, safety_stop, max_policy_steps, episode_ended, or coarse_handoff (returning "
+    "receipt.queue_summary). "
+    "3) Choose delegation_mode per step: 'whole_step' (default) runs 1..7 ordered motions end-to-end with terminal "
+    "release verification; 'coarse_handoff' runs 1..2 motions — either a single grasp/lift or a 2-stage grasp "
+    "(ends_on='close') + coarse transport near the target opening (ends_on='none', stopping cleanly on monitor_done or "
+    "kinematic arrival settle) — returning receipt.handoff_state (tcp_pose_m, measured_aperture_m) so you use "
+    "robot_action + geometry_query ONLY for the final 0.02..0.05 m (2..5 cm) precision insertion/alignment, then "
+    "immediately return to robot_policy_delegate for the next item, lever, or lid. "
+    "4) Passive-arm auto-lock & Chunk-0 arbitration: an omitted arm is told 'Keep still'. Omit lock_passive_arm by "
+    "default so the runtime auto-locks idle arms while arbitrating single-arm vs bimanual reach at Chunk 0 (0 sim "
+    "steps, 0 LLM tokens; unlocking bimanual coordination or swapping active arm when the passive arm is empty and "
+    "predicted displacement >= 0.08 m, while NEVER unlocking or swapping a closed/holding arm); pass explicit "
+    "lock_passive_arm=true only when holding an already-grasped object steady, or lock_passive_arm=false when known "
+    "bimanual. "
+    "Task levels sent: {sent_desc} (unless omit_global_task=true) plus sub_task (L2) and per-arm L1 motion(s). "
+    "{post_close_desc}"
+    "Memory: {memory_desc} Manual robot_action/robot_wait moves invalidate stale episodic keyframes automatically. "
+    "Runtime guards: before Chunk 0, calibrated MC confidence may reject out-of-distribution calls at 0 steps "
+    "(stop_reason='atom_low_confidence'); if a close motion collapses to an empty jaw, in-loop micro-recovery opens and "
+    "lifts +0.035 m to let Atom re-grasp once before advancing; during healthy high-confidence progress, the per-step "
+    "limit may extend once automatically within the remaining native reserve. supervision_mode ('adaptive' default, "
+    "'every_chunk', or 'terminal_only') checks physical progress every {every} steps (first non-collision takeover "
+    "deferred until {min_takeover} steps; {streak} consecutive takeover verdict(s) stop the call), bounded to at most "
+    "{fraction}% of remaining native steps (base {steps} steps per motion). "
+    "Scoped recovery: after coarse_handoff, monitor_takeover, passive_arm_conflict, safety_stop, or partial "
+    "subtask_queue, read receipt.next_action_guidance and receipt.handoff_state, use robot_action only for the "
+    "1..3-step terminal alignment or local unstick on THAT step, then immediately re-delegate remaining items/subtasks "
+    "via robot_policy_delegate."
+)
+
+SYNERGY_V4_DEVELOPER_TEMPLATE = """
+## Bi-modal System 2 <-> Atomic VLA synergy v4 (StellarVLA-Atom)
+Maximize closed-loop VLA physical duty cycle while keeping System 2 focused on cognition and tight 3D alignment:
+- Reason Once, Delegate Execution (omit_global_task=true): for tasks involving reading text/labels, math/counting, size/order comparison, or board rules, solve the logic in 1 turn yourself, translate each move into plain object appearance + spatial target (sub_task + arm_motion), and pass omit_global_task=true so abstract puzzle/math text is hidden from the VLA.
+- Batch Independent Steps (subtask_queue): when moving, folding, sorting, or sweeping multiple items in sequence, queue 2..5 follow-up subtasks in subtask_queue in a single robot_policy_delegate call instead of waking up between every item.
+- 2-Stage coarse_handoff -> Precision robot_action -> Mandatory Return to VLA: for tight insertions, pass 2 motions in delegation_mode='coarse_handoff' (motion 0 ends_on='close' grasp, motion 1 ends_on='none' coarse transport right above the opening; single-motion grasp keeps automatic {post_close}-step post-close lift), use robot_action + geometry_query only for the final 2..5 cm (0.02..0.05 m) insertion/alignment, then immediately return to robot_policy_delegate for the next item, lever, or lid.
+- Omit lock_passive_arm by default so runtime auto-locks idle arms while arbitrating single-arm vs bimanual reach at Chunk 0 (0 steps / 0 tokens; never unlocks/swaps a holding arm); pass explicit lock_passive_arm=true only when holding an already-grasped object steady, or lock_passive_arm=false when known bimanual.
+- Scoped recovery & mandatory re-delegation: after coarse_handoff, monitor_takeover, passive_arm_conflict, atom_low_confidence, or partial subtask_queue, inspect receipt.next_action_guidance and receipt.handoff_state, use robot_action only for a 1..3-step local unstick/alignment, and immediately re-delegate remaining subtasks via robot_policy_delegate.
+"""
+
+SUBTASK_QUEUE_ITEM_HELP = {
+    "sub_task": (
+        "Required. Concise L2 subgoal sentence (1..300 chars) for this queued subtask naming target object by plain "
+        "appearance and spatial destination."
+    ),
+    "left_arm_motion": (
+        "Optional (at least one arm motion required). Left-arm L1 motion sentence (1..300 chars), without naming the "
+        "arm. Omit to keep the left arm still."
+    ),
+    "right_arm_motion": (
+        "Optional (at least one arm motion required). Right-arm L1 motion sentence (1..300 chars), without naming the "
+        "arm. Omit to keep the right arm still."
+    ),
+    "left_arm_ends_on": (
+        "Required. Gripper transition ending left arm's first motion in this subtask: 'close', 'open', or 'none' "
+        "(must be 'none' if left_arm_motion is omitted)."
+    ),
+    "right_arm_ends_on": (
+        "Required. Gripper transition ending right arm's first motion in this subtask: 'close', 'open', or 'none' "
+        "(must be 'none' if right_arm_motion is omitted)."
+    ),
+    "next_motions": (
+        "Optional ordered list of 1..6 subsequent motions under this queued sub_task (1..2 total motions if "
+        "delegation_mode='coarse_handoff')."
+    ),
+    "delegation_mode": (
+        "Optional collaboration scope (default 'whole_step'): 'whole_step' (1..7 motions end-to-end) or "
+        "'coarse_handoff' (1..2 motions; stops the queue after returning handoff_state)."
+    ),
+    "lock_passive_arm": (
+        "Optional boolean. Omit by default so runtime auto-locks idle arms while arbitrating single-arm vs bimanual "
+        "reach at Chunk 0; pass true only to force-lock an arm holding an object, or false for known bimanual motion."
+    ),
+    "omit_global_task": (
+        "Optional boolean (default false). Set true to hide the episode Global Task (L3) so Atom conditions purely on "
+        "this queued sub_task (L2) and arm motions (L1)."
+    ),
+    "subtask_note": (
+        "Optional short note (1..1000 chars) passed only to the camera supervisor stating expected physical end state."
+    ),
+}
+
+FIELD_HELP_L1_SYNERGY_V4 = dict(
+    FIELD_HELP_L1_SYNERGY,
+    sub_task=(
+        "Required. Concise L2 subgoal sentence (1..300 chars) naming the target object by plain appearance and spatial "
+        "destination (e.g. 'Pick up the red cube and place it onto the left mat.')."
+    ),
+    left_arm_motion=(
+        "Optional (at least one arm motion required). Short imperative L1 sentence for the left arm (1..300 chars), "
+        "without naming the arm (e.g. 'Grasp the red cube on the table.'). Omit to keep the left arm still."
+    ),
+    right_arm_motion=(
+        "Optional (at least one arm motion required). Short imperative L1 sentence for the right arm (1..300 chars), "
+        "without naming the arm (e.g. 'Place the green token onto the tray.'). Omit to keep the right arm still."
+    ),
+    next_motions=(
+        "Optional ordered list of 1..6 subsequent motion items under the same sub_task (omit for a single-motion call; "
+        "at most 1 item when delegation_mode='coarse_handoff' for 2-stage grasp + coarse transport). Each item "
+        "specifies left_arm_motion and/or right_arm_motion plus left_arm_ends_on and right_arm_ends_on ('close', "
+        "'open', or 'none')."
+    ),
+    delegation_mode=(
+        "Optional mode controlling collaboration scope (default 'whole_step'): 'whole_step' (primary) delegates a "
+        "complete 1..7-motion manipulation step end-to-end with terminal release verification; 'coarse_handoff' "
+        "delegates 1..2 motions — either a single grasp/lift or 2-stage grasp ('close') + coarse transport above "
+        "the opening ('none', stopping on monitor_done or kinematic settle) — and returns handoff_state (tcp_pose_m, "
+        "measured_aperture_m) for 0.02..0.05 m System 2 terminal alignment via robot_action."
+    ),
+    lock_passive_arm=(
+        "Optional boolean. Omit by default so runtime auto-locks idle ('Keep still') arms while enabling Chunk-0 "
+        "passive-arm arbitration (0 steps / 0 tokens: unlocks bimanual reach or swaps active arm if an empty passive "
+        "arm has predicted displacement >= 0.08 m, while NEVER unlocking or swapping a closed/holding arm). Pass "
+        "explicit true only when holding an already-grasped object steady, or false when known bimanual."
+    ),
+    omit_global_task=(
+        "Optional boolean (default false). Pass true whenever the episode instruction involves reading labels, math, "
+        "counting, ordering, or board rules so you solve the logic once and Atom executes purely from plain-appearance "
+        "sub_task (L2) and arm motions (L1)."
+    ),
+    subtask_queue=(
+        "Optional ordered array of 1..5 follow-up subtasks executed autonomously inside the same tool call whenever "
+        "each prior subtask finishes cleanly in whole_step mode and >= 40 native steps remain. Each item accepts "
+        "{sub_task, left_arm_motion, right_arm_motion, left_arm_ends_on, right_arm_ends_on, next_motions, "
+        "delegation_mode, lock_passive_arm, omit_global_task, subtask_note} and is validated at admission (0 steps on "
+        "schema error). Stops immediately on monitor_takeover, atom_low_confidence, passive_arm_conflict, safety_stop, "
+        "max_policy_steps, episode_ended, or coarse_handoff; results are summarized in receipt.queue_summary."
+    ),
+)
+
+EXAMPLES_L1_SYNERGY_V4 = [
+    dict(
+        observation_id="obs_1",
+        sub_task="Pick up the red cube and place it onto the left mat.",
+        left_arm_motion="Grasp the red cube on the table.",
+        left_arm_ends_on="close",
+        right_arm_ends_on="none",
+        next_motions=[
+            dict(left_arm_motion="Place the red cube onto the left mat.", left_arm_ends_on="open", right_arm_ends_on="none"),
+        ],
+        delegation_mode="whole_step",
+        omit_global_task=True,
+        subtask_note="Red cube placed flat on the left mat after release.",
+        subtask_queue=[
+            dict(
+                sub_task="Pick up the blue cube and place it onto the center mat.",
+                right_arm_motion="Grasp the blue cube on the table.",
+                left_arm_ends_on="none",
+                right_arm_ends_on="close",
+                next_motions=[
+                    dict(right_arm_motion="Place the blue cube onto the center mat.",
+                         left_arm_ends_on="none", right_arm_ends_on="open"),
+                ],
+                delegation_mode="whole_step",
+                omit_global_task=True,
+                subtask_note="Blue cube seated stably on the center mat.",
+            ),
+            dict(
+                sub_task="Pick up the green cube and place it onto the right mat.",
+                right_arm_motion="Grasp the green cube on the table.",
+                left_arm_ends_on="none",
+                right_arm_ends_on="close",
+                next_motions=[
+                    dict(right_arm_motion="Place the green cube onto the right mat.",
+                         left_arm_ends_on="none", right_arm_ends_on="open"),
+                ],
+                delegation_mode="whole_step",
+                omit_global_task=True,
+                subtask_note="Green cube seated stably on the right mat.",
+            ),
+        ],
+    ),
+    dict(
+        observation_id="obs_2",
+        sub_task="Grasp the wooden cylinder and bring it right above the circular opening.",
+        left_arm_motion="Grasp the wooden cylinder near its upper half.",
+        left_arm_ends_on="close",
+        right_arm_ends_on="none",
+        next_motions=[
+            dict(left_arm_motion="Carry the wooden cylinder directly above the circular opening.",
+                 left_arm_ends_on="none", right_arm_ends_on="none"),
+        ],
+        delegation_mode="coarse_handoff",
+        subtask_note="Cylinder grasped and positioned above the opening for final 0.02..0.05 m robot_action alignment.",
+    ),
+    dict(
+        observation_id="obs_3",
+        sub_task="Pick up the green token and place it onto the tray.",
+        right_arm_motion="Grasp the green token on the table.",
+        left_arm_ends_on="none",
+        right_arm_ends_on="close",
+        next_motions=[
+            dict(right_arm_motion="Place the green token upright onto the tray.",
+                 left_arm_ends_on="none", right_arm_ends_on="open"),
+        ],
+        delegation_mode="whole_step",
+        supervision_mode="adaptive",
+        subtask_note="Green token seated flat and stable on the tray after release.",
+    ),
+]
+
+
+def _render_synergy_v4(steps, every, streak, fraction, memory, global_task, post_close, min_takeover):
+    sent_desc = ("the episode's native Global Task (L3)" if global_task == "send"
+                 else "L2 + L1 only (Global Task omitted)")
+    memory_desc = ("episodic keyframe memory (bounded recent + long-term frames across calls and queued subtasks)."
+                   if memory == "episode" else "fresh empty memory per call.")
+    post_close_desc = (
+        f"When a single-motion call ends on a gripper close, the policy continues for {post_close} steps "
+        f"({post_close / 25:.2f} s at 25 Hz) under the same text so the grasp lifts cleanly before returning "
+        "(no 'Keep still' hold item needed). "
+        if post_close > 0 else ""
+    )
+    tool_text = SYNERGY_V4_TOOL_TEMPLATE.format(
+        sent_desc=sent_desc,
+        post_close_desc=post_close_desc,
+        memory_desc=memory_desc,
+        every=every,
+        min_takeover=min_takeover,
+        streak=streak,
+        fraction=int(round(fraction * 100)),
+        steps=steps,
+    )
+    dev_text = SYNERGY_V4_DEVELOPER_TEMPLATE.format(post_close=post_close)
+    return tool_text, dev_text
+
+
 def tool_description_l1(steps=2000, every=32, streak=1, fraction=0.8, memory="episode", global_task="send",
                         use="every", updates="fixed", post_close=0, min_motions=1, hold=0, whole_step=False,
-                        whole_step_narrow_own=False, synergy=False, min_takeover=0):
+                        whole_step_narrow_own=False, synergy=False, min_takeover=0, synergy_v4=False):
     """``every``: policy steps between supervisor checks of a call with an Atom Task (every call at this gate);
     ``global_task``: wall_oss.atom_global_task; ``use``: wall_oss.atom_l1_use; ``updates``:
     wall_oss.atom_level_updates ('gripper': a call carries the motion list of one step); ``post_close``:
@@ -852,8 +1096,10 @@ def tool_description_l1(steps=2000, every=32, streak=1, fraction=0.8, memory="ep
     min motions 2: a hold item of that many policy steps when nothing follows); ``whole_step``:
     wall_oss.atom_l1_whole_step in force (True, with min motions 2, hold items and atom_l1_use = suited:
     WHOLE_STEP_TOOL and the whole-step list rule); ``whole_step_narrow_own``: wall_oss.atom_l1_whole_step_narrow_own
-    (True, with whole_step: WHOLE_STEP_NARROW_OWN_TOOL); ``synergy``: wall_oss.atom_synergy; the defaults leave the
-    text unchanged."""
+    (True, with whole_step: WHOLE_STEP_NARROW_OWN_TOOL); ``synergy``: wall_oss.atom_synergy; ``synergy_v4``:
+    wall_oss.atom_synergy_v4; the defaults leave the text unchanged."""
+    if synergy_v4:
+        return _render_synergy_v4(steps, every, streak, fraction, memory, global_task, post_close, min_takeover)[0]
     if synergy:
         return _render_synergy(steps, every, streak, fraction, memory, global_task, post_close, min_takeover)[0]
     gripper = _l1_gripper(updates)
@@ -880,7 +1126,9 @@ def tool_description_l1(steps=2000, every=32, streak=1, fraction=0.8, memory="ep
 
 def developer_text_l1(steps=2000, every=32, streak=1, fraction=0.8, memory="episode", global_task="send",
                       use="every", updates="fixed", post_close=0, min_motions=1, hold=0, whole_step=False,
-                      whole_step_narrow_own=False, synergy=False, min_takeover=0):
+                      whole_step_narrow_own=False, synergy=False, min_takeover=0, synergy_v4=False):
+    if synergy_v4:
+        return _render_synergy_v4(steps, every, streak, fraction, memory, global_task, post_close, min_takeover)[1]
     if synergy:
         return _render_synergy(steps, every, streak, fraction, memory, global_task, post_close, min_takeover)[1]
     gripper = _l1_gripper(updates)
@@ -919,11 +1167,13 @@ def adjust_schema(schema):
     return schema
 
 
-def adjust_schema_l1(schema, updates="fixed", per_call_omit=True, min_motions=1, hold=0, synergy=False):
+def adjust_schema_l1(schema, updates="fixed", per_call_omit=True, min_motions=1, hold=0, synergy=False,
+                     synergy_v4=False):
     """The robot_policy_delegate input schema at atom_l1_v1: sub_task (required) and the two arm motion fields (at least
     one is required, checked at admission); no instruction. With wall_oss.atom_level_updates = gripper also the required
     left_arm_ends_on / right_arm_ends_on (close, open or none) and next_motions: up to three further items (or up to six
-    under wall_oss.atom_synergy, alongside delegation_mode, lock_passive_arm and supervision_mode)."""
+    under wall_oss.atom_synergy, alongside delegation_mode, lock_passive_arm and supervision_mode; plus subtask_queue
+    with up to five follow-up subtasks under wall_oss.atom_synergy_v4)."""
     schema["properties"].pop("instruction", None)
     for name in L1_FIELDS:
         schema["properties"][name] = dict(type="string", minLength=1, maxLength=MAX_LEVEL_CHARS)
@@ -941,7 +1191,7 @@ def adjust_schema_l1(schema, updates="fixed", per_call_omit=True, min_motions=1,
                 for name in ("left_arm_motion", "right_arm_motion")}
         item.update({name: dict(type="string", enum=list(ENDS_ON), description=helps[name])
                      for name in ends})
-        max_next = MAX_NEXT_MOTIONS_SYNERGY if synergy else 3
+        max_next = MAX_NEXT_MOTIONS_SYNERGY if (synergy or synergy_v4) else 3
         schema["properties"]["next_motions"] = dict(type="array", maxItems=max_next, items=dict(
             type="object", properties=item, required=list(ends), minProperties=2 if hold else 3,
             additionalProperties=False))
@@ -949,13 +1199,49 @@ def adjust_schema_l1(schema, updates="fixed", per_call_omit=True, min_motions=1,
         if min2:
             schema["properties"]["next_motions"]["minItems"] = 1
             schema["required"].append("next_motions")
-    if synergy:
+    if synergy or synergy_v4:
         schema["properties"]["delegation_mode"] = dict(
             type="string", enum=list(DELEGATION_MODES), default="whole_step")
-        schema["properties"]["lock_passive_arm"] = dict(
-            type="boolean", default=True)
+        if synergy_v4:
+            # Under v4, omitting lock_passive_arm enables auto-lock + Chunk-0 passive-arm arbitration.
+            schema["properties"]["lock_passive_arm"] = dict(type="boolean")
+        else:
+            schema["properties"]["lock_passive_arm"] = dict(type="boolean", default=True)
         schema["properties"]["supervision_mode"] = dict(
             type="string", enum=list(SUPERVISION_MODES), default="adaptive")
         schema["properties"]["min_confidence"] = dict(
             type="number", minimum=0.0, maximum=1.0)
+    if synergy_v4 and _l1_gripper(updates):
+        q_next = deepcopy(schema["properties"]["next_motions"])
+        q_next["description"] = SUBTASK_QUEUE_ITEM_HELP["next_motions"]
+        q_props = {
+            "sub_task": dict(type="string", minLength=1, maxLength=MAX_LEVEL_CHARS,
+                             description=SUBTASK_QUEUE_ITEM_HELP["sub_task"]),
+            "left_arm_motion": dict(type="string", minLength=1, maxLength=MAX_LEVEL_CHARS,
+                                    description=SUBTASK_QUEUE_ITEM_HELP["left_arm_motion"]),
+            "right_arm_motion": dict(type="string", minLength=1, maxLength=MAX_LEVEL_CHARS,
+                                     description=SUBTASK_QUEUE_ITEM_HELP["right_arm_motion"]),
+            "left_arm_ends_on": dict(type="string", enum=list(ENDS_ON),
+                                     description=SUBTASK_QUEUE_ITEM_HELP["left_arm_ends_on"]),
+            "right_arm_ends_on": dict(type="string", enum=list(ENDS_ON),
+                                      description=SUBTASK_QUEUE_ITEM_HELP["right_arm_ends_on"]),
+            "next_motions": q_next,
+            "delegation_mode": dict(type="string", enum=list(DELEGATION_MODES), default="whole_step",
+                                    description=SUBTASK_QUEUE_ITEM_HELP["delegation_mode"]),
+            "lock_passive_arm": dict(type="boolean", description=SUBTASK_QUEUE_ITEM_HELP["lock_passive_arm"]),
+            "subtask_note": dict(type="string", minLength=1, maxLength=1000,
+                                 description=SUBTASK_QUEUE_ITEM_HELP["subtask_note"]),
+        }
+        if per_call_omit:
+            q_props["omit_global_task"] = dict(type="boolean", description=SUBTASK_QUEUE_ITEM_HELP["omit_global_task"])
+        schema["properties"]["subtask_queue"] = dict(
+            type="array",
+            maxItems=MAX_SUBTASK_QUEUE_SYNERGY_V4,
+            items=dict(
+                type="object",
+                properties=q_props,
+                required=["sub_task", "left_arm_ends_on", "right_arm_ends_on"],
+                additionalProperties=False,
+            ),
+        )
     return schema

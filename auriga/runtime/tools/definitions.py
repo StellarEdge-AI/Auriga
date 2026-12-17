@@ -656,6 +656,7 @@ def public_definitions(*, vggt_height=False, object_table=False, scene3d=False, 
             # elements 11..12 exist only when wall_oss.atom_synergy is True.
             whole_step = delegation_gate.whole_step(wall_oss_atom)
             synergy = delegation_gate.synergy_enabled(wall_oss_atom)
+            synergy_v4 = delegation_gate.synergy_v4_enabled(wall_oss_atom)
             item["description"] = tool_description(wall_oss_gate, wall_oss_call_budget, *wall_oss_monitor,
                                                    atom=wall_oss_atom)
             if delegation_gate.requires_instruction(wall_oss_gate):
@@ -663,16 +664,17 @@ def public_definitions(*, vggt_height=False, object_table=False, scene3d=False, 
             if delegation_gate.level_fields(wall_oss_gate):
                 from ...cortex.context.atom_delegation_gate import adjust_schema, adjust_schema_l1
                 if delegation_gate.motions_only(wall_oss_gate):
-                    adjust_schema_l1(item["inputSchema"], updates, per_call_omit, min_motions, hold, synergy=synergy)
+                    adjust_schema_l1(item["inputSchema"], updates, per_call_omit, min_motions, hold,
+                                     synergy=synergy, synergy_v4=synergy_v4)
                 else:
                     adjust_schema(item["inputSchema"])
             if delegation_gate.fixed_budget(wall_oss_gate):
                 # The run fixes the call budget (wall_oss.call_budget_*); the actor does not choose one.
                 item["inputSchema"]["properties"].pop("max_policy_steps", None)
             item["_field_help"] = delegation_gate.field_help(wall_oss_gate, updates, per_call_omit, min_motions, hold,
-                                                             whole_step, synergy=synergy)
+                                                             whole_step, synergy=synergy, synergy_v4=synergy_v4)
             item["_examples"] = delegation_gate.examples(wall_oss_gate, updates, min_motions, hold, whole_step,
-                                                         synergy=synergy)
+                                                         synergy=synergy, synergy_v4=synergy_v4)
         if name == "robot_observe" and any(observe3d[:2]):
             from ...perception.external.obs3d import catalogue_sentence
             item["description"] += catalogue_sentence(*observe3d)

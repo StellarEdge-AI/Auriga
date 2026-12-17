@@ -107,10 +107,13 @@ def _jaw_aperture_normalized(robot_state, side):
     if not isinstance(gripper, dict):
         return None
     norm = gripper.get("opening_normalized")
-    if isinstance(norm, (int, float)) and math.isfinite(norm):
+    if isinstance(norm, (int, float)) and not isinstance(norm, bool) and math.isfinite(norm):
         return float(norm)
+    opening_m = gripper.get("opening_m")
+    if isinstance(opening_m, (int, float)) and not isinstance(opening_m, bool) and math.isfinite(opening_m):
+        return min(1.0, max(0.0, float(opening_m) / 0.088807166))
     pos = gripper.get("position_m")
-    if isinstance(pos, list) and pos and all(isinstance(v, (int, float)) and math.isfinite(v) for v in pos):
+    if isinstance(pos, list) and pos and all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in pos):
         # ARX-X5 max single-finger travel is ~0.044 m (total aperture 0.088 m).
         return min(1.0, max(0.0, (sum(float(v) for v in pos) / len(pos)) / 0.044))
     return None

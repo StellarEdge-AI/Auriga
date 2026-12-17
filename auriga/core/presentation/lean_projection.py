@@ -392,6 +392,19 @@ def _summary_robot_policy_delegate(value, arguments):
         lock = receipt["passive_arm_lock"]
         result["passive_arm_lock"] = {k: _round(lock[k], 4) for k in
                                       ("locked_arms", "clamped_rows", "max_suppressed_pos_delta_m") if k in lock}
+    if isinstance(receipt.get("arm_arbitration"), dict):
+        arb = receipt["arm_arbitration"]
+        result["arm_arbitration"] = {k: _round(arb[k], 4) for k in (
+            "resolved_mode", "requested_active_arm", "effective_active_arm",
+            "active_disp_m", "passive_disp_m", "passive_arm_holding") if k in arb}
+    if isinstance(receipt.get("queue_summary"), dict):
+        qs = receipt["queue_summary"]
+        result["queue_summary"] = {k: qs[k] for k in ("total_subtasks", "completed_subtasks", "stopped_at_index")
+                                   if k in qs}
+    if receipt.get("empty_close_retries"):
+        result["empty_close_retries"] = receipt["empty_close_retries"]
+    if receipt.get("adaptive_budget_extended_steps"):
+        result["adaptive_budget_extended_steps"] = receipt["adaptive_budget_extended_steps"]
     mc = receipt.get("atom_mc")
     if isinstance(mc, dict):
         result["atom_mc"] = {k: _round(mc[k], 4) for k in (

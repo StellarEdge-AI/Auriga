@@ -891,6 +891,24 @@ class WallOssConfig(Section):
     monitor_reasoning_effort: str | None = option(None, choices=('minimal', 'low', 'medium', 'high'))
     # max_tokens passed to /chat/completions supervisor calls (default 400 matches legacy progress_monitor.py).
     monitor_max_tokens: int = option(400, minimum=64, maximum=2000)
+    # Atom Synergy v4 contract (requires atom_synergy=true): enables multi-subtask autonomous queue (subtask_queue),
+    # cognitive-physical decoupling prompts, 2-stage coarse_handoff, and factual next_action_guidance receipt hints.
+    # Omitted from snapshots at default (OMITTED_DEFAULT_FIELDS).
+    atom_synergy_v4: bool = False
+    # Chunk-0 passive-arm conflict detection & zero-token GPU counterfactual arbitration (requires adapter='atom').
+    # Detects large predicted displacement on a non-holding passive arm at Chunk 0 and either unlocks bimanual
+    # coordination or runs a non-mutating swapped-arm counterfactual inference at 0 sim steps. Omitted at default.
+    atom_arm_arbitration: bool = False
+    atom_arm_conflict_min_disp_m: float = option(0.08, minimum=0.01, maximum=0.50)
+    atom_arm_conflict_ratio: float = option(1.8, minimum=1.0, maximum=10.0)
+    # In-loop zero-token empty-grasp micro-recovery retries per motion (0 disables; 1 in atom-synergy-v4.json).
+    # Omitted at default.
+    atom_empty_close_retry_max: int = option(0, minimum=0, maximum=3)
+    # Deterministic upward lift (m) during an empty-close micro-recovery chunk before Atom re-grasps. Omitted at default.
+    atom_empty_close_lift_m: float = option(0.035, minimum=0.005, maximum=0.15)
+    # Adaptive high-confidence step budget extension multiplier (1.0 disables; 1.5 extends 144 -> 216 steps once when
+    # execution is healthy and episode reserve allows). Omitted at default.
+    atom_adaptive_budget_multiplier: float = option(1.0, minimum=1.0, maximum=3.0)
 
 
 @dataclass(frozen=True)
@@ -1613,7 +1631,14 @@ OMITTED_DEFAULT_FIELDS = {('model', 'route_failover'): None, ('wall_oss', 'atom_
                           ('wall_oss', 'monitor_max_skip_chunks'): None,
                           ('wall_oss', 'monitor_goal_aware'): None,
                           ('wall_oss', 'monitor_reasoning_effort'): None,
-                          ('wall_oss', 'monitor_max_tokens'): None}
+                          ('wall_oss', 'monitor_max_tokens'): None,
+                          ('wall_oss', 'atom_synergy_v4'): None,
+                          ('wall_oss', 'atom_arm_arbitration'): None,
+                          ('wall_oss', 'atom_arm_conflict_min_disp_m'): None,
+                          ('wall_oss', 'atom_arm_conflict_ratio'): None,
+                          ('wall_oss', 'atom_empty_close_retry_max'): None,
+                          ('wall_oss', 'atom_empty_close_lift_m'): None,
+                          ('wall_oss', 'atom_adaptive_budget_multiplier'): None}
 # What a RoboColiseum policy-config.json keeps at its defaults too (Config.to_dict(keep=...); written by
 # apps/robocoliseum/runner.py and apps/robocoliseum_hosted/episode.py): the gateway's Config.load layers
 # configs/auriga.json and configs/auriga.local.json under that file, so writing these out keeps a host file's storage
@@ -1766,6 +1791,12 @@ class Config(Section):
         if self.wall_oss.atom_synergy and (self.wall_oss.adapter != 'atom' or self.wall_oss.gate != 'atom_l1_v1'
                                            or self.wall_oss.atom_level_updates != 'gripper'):
             raise ConfigError('wall_oss_atom_synergy_requires_adapter_atom_gate_atom_l1_v1_and_gripper_updates')
+        if self.wall_oss.atom_synergy_v4 and not self.wall_oss.atom_synergy:
+            raise ConfigError('wall_oss_atom_synergy_v4_requires_atom_synergy')
+        if self.wall_oss.atom_arm_arbitration and self.wall_oss.adapter != 'atom':
+            raise ConfigError('wall_oss_atom_arm_arbitration_requires_adapter_atom')
+        if self.wall_oss.atom_empty_close_retry_max > 0 and self.wall_oss.adapter != 'atom':
+            raise ConfigError('wall_oss_atom_empty_close_retry_requires_adapter_atom')
         if self.wall_oss.atom_lock_passive_arm and self.wall_oss.adapter != 'atom':
             raise ConfigError('wall_oss_atom_lock_passive_arm_requires_adapter_atom')
         if self.wall_oss.atom_invalidate_memory_on_manual_action and self.wall_oss.adapter != 'atom':
