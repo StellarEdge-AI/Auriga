@@ -844,28 +844,38 @@ def _render_synergy(steps, every, streak, fraction, memory, global_task, post_cl
     return tool_text, dev_text
 
 
-# -------------- gate atom_l1_v1, wall_oss.atom_synergy_v4 (Cognitive-Physical Decoupling & Autonomous Queue v4)
+# -------------- gate atom_l1_v1, wall_oss.atom_synergy_v4 (Cognitive-Physical Decoupling & Autonomous Queue v4.1)
 SYNERGY_V4_TOOL_TEMPLATE = (
     "Delegate one manipulation step or an autonomous multi-subtask queue to the dual-arm StellarVLA-Atom visuomotor "
-    "policy (25 Hz native EE pose + gripper chunks). You own high-level cognition and exact 3D terminal precision; Atom "
-    "owns continuous closed-loop physical execution from three-camera RGB and proprioception without reasoning, "
-    "counting, reading, or checking its own end state. "
-    "1) Reason Once, Delegate Execution (omit_global_task=true): whenever a task requires reading text/labels, math or "
-    "counting, size/order comparison, or board rules, solve the cognitive logic in 1 turn yourself, translate each "
-    "physical move into plain object appearance + spatial target (sub_task + arm_motion), and pass "
-    "omit_global_task=true so abstract puzzle/math task wording is hidden from the VLA. "
-    "2) Batch Independent Steps (subtask_queue): when moving, folding, sorting, or sweeping multiple items in sequence, "
-    "queue 2..5 follow-up subtasks in subtask_queue inside a single call instead of waking up between every item; the "
-    "runtime refreshes observations, preserves episodic long-term keyframes, runs MC confidence gating + Chunk-0 arm "
-    "arbitration on each queued subtask, and stops immediately on monitor_takeover, atom_low_confidence, "
-    "passive_arm_conflict, safety_stop, max_policy_steps, episode_ended, or coarse_handoff (returning "
-    "receipt.queue_summary). "
-    "3) Choose delegation_mode per step: 'whole_step' (default) runs 1..7 ordered motions end-to-end with terminal "
-    "release verification; 'coarse_handoff' runs 1..2 motions — either a single grasp/lift or a 2-stage grasp "
-    "(ends_on='close') + coarse transport near the target opening (ends_on='none', stopping cleanly on monitor_done or "
-    "kinematic arrival settle) — returning receipt.handoff_state (tcp_pose_m, measured_aperture_m) so you use "
-    "robot_action + geometry_query ONLY for the final 0.02..0.05 m (2..5 cm) precision insertion/alignment, then "
-    "immediately return to robot_policy_delegate for the next item, lever, or lid. "
+    "policy (25 Hz native EE pose + gripper chunks). You own high-level cognition and tight 3D precision; Atom owns "
+    "continuous closed-loop physical execution from three-camera RGB and proprioception without reasoning, counting, "
+    "reading, or checking its own end state. "
+    "1) Keep Global Task (L3) by Default (omit_global_task=false): leave omit_global_task omitted (false) on ordinary "
+    "manipulation, sorting, sizing, ordering, container/compartment loading, tool use, and folding so Atom receives "
+    "the native Global Task (L3) it was trained on (>80% of training samples include L3). Pass omit_global_task=true "
+    "ONLY when the native task instruction is an indirect symbolic puzzle (such as solving an arithmetic problem, "
+    "reading printed digits/words to infer a target, or playing a board game) where the task text does not directly "
+    "state which physical object goes where — solve that logic once in 1 turn and translate each physical move into "
+    "plain object appearance + spatial destination. "
+    "2) Prefer whole_step + Batch Independent Steps (subtask_queue): prefer delegation_mode='whole_step' (default, "
+    "1..7 ordered motions end-to-end with terminal release verification) for complete pick-and-place, container/"
+    "compartment loading, folding, hanging, bimanual handoffs, and initial tool pickup/transfer. When moving, folding, "
+    "sorting, or hanging multiple independent items in sequence, queue 2..5 follow-up subtasks in subtask_queue inside "
+    "a single call instead of waking up between items; the runtime refreshes observations, preserves episodic "
+    "long-term keyframes, runs MC confidence gating + Chunk-0 arm arbitration on each queued subtask, and stops "
+    "immediately on monitor_takeover, atom_low_confidence, passive_arm_conflict, safety_stop, max_policy_steps, "
+    "episode_ended, or coarse_handoff (returning receipt.queue_summary). "
+    "3) Scoped coarse_handoff & Explicit Do-Not-Delegate Boundary: use delegation_mode='coarse_handoff' (1-stage "
+    "grasp/lift, or 2-stage grasp ends_on='close' + coarse transport near the target opening ends_on='none' stopping "
+    "on monitor_done or kinematic arrival settle, returning receipt.handoff_state with tcp_pose_m and "
+    "measured_aperture_m) ONLY for solid or handle-grasped items requiring sub-centimeter terminal insertion into a "
+    "tight opening/post/port where grasping the body or handle leaves the mating feature unobstructed; then finish "
+    "the final 0.02..0.05 m (2..5 cm) terminal alignment with geometry_query + robot_action and resume "
+    "robot_policy_delegate for remaining independent items. Do NOT delegate (execute directly with geometry_query + "
+    "robot_action) when: (a) an object has an internal perforation or through-opening that must slide onto a post/rod "
+    "where a policy center-grasp would physically cover or obstruct the opening with the gripper jaws, (b) "
+    "constructing multi-tier unfastened freestanding structures or bridges where centimeter contact or release offset "
+    "topples lower load-bearing supports, or (c) breaking an instant-fail task rule fails the episode at once. "
     "4) Passive-arm auto-lock & Chunk-0 arbitration: an omitted arm is told 'Keep still'. Omit lock_passive_arm by "
     "default so the runtime auto-locks idle arms while arbitrating single-arm vs bimanual reach at Chunk 0 (0 sim "
     "steps, 0 LLM tokens; unlocking bimanual coordination or swapping active arm when the passive arm is empty and "
@@ -882,20 +892,20 @@ SYNERGY_V4_TOOL_TEMPLATE = (
     "'every_chunk', or 'terminal_only') checks physical progress every {every} steps (first non-collision takeover "
     "deferred until {min_takeover} steps; {streak} consecutive takeover verdict(s) stop the call), bounded to at most "
     "{fraction}% of remaining native steps (base {steps} steps per motion). "
-    "Scoped recovery: after coarse_handoff, monitor_takeover, passive_arm_conflict, safety_stop, or partial "
-    "subtask_queue, read receipt.next_action_guidance and receipt.handoff_state, use robot_action only for the "
-    "1..3-step terminal alignment or local unstick on THAT step, then immediately re-delegate remaining items/subtasks "
-    "via robot_policy_delegate."
+    "One-Strike recovery: read receipt.next_action_guidance and receipt.handoff_state after every call. After "
+    "monitor_takeover or atom_low_confidence, finish THAT failed subtask directly with robot_action (do NOT repeatedly "
+    "re-delegate the same failing motion or non-prehensile push/sweep); resume robot_policy_delegate afterwards only "
+    "for separate independent objects or distinct fluid pick-and-place phases."
 )
 
 SYNERGY_V4_DEVELOPER_TEMPLATE = """
-## Bi-modal System 2 <-> Atomic VLA synergy v4 (StellarVLA-Atom)
-Maximize closed-loop VLA physical duty cycle while keeping System 2 focused on cognition and tight 3D alignment:
-- Reason Once, Delegate Execution (omit_global_task=true): for tasks involving reading text/labels, math/counting, size/order comparison, or board rules, solve the logic in 1 turn yourself, translate each move into plain object appearance + spatial target (sub_task + arm_motion), and pass omit_global_task=true so abstract puzzle/math text is hidden from the VLA.
-- Batch Independent Steps (subtask_queue): when moving, folding, sorting, or sweeping multiple items in sequence, queue 2..5 follow-up subtasks in subtask_queue in a single robot_policy_delegate call instead of waking up between every item.
-- 2-Stage coarse_handoff -> Precision robot_action -> Mandatory Return to VLA: for tight insertions, pass 2 motions in delegation_mode='coarse_handoff' (motion 0 ends_on='close' grasp, motion 1 ends_on='none' coarse transport right above the opening; single-motion grasp keeps automatic {post_close}-step post-close lift), use robot_action + geometry_query only for the final 2..5 cm (0.02..0.05 m) insertion/alignment, then immediately return to robot_policy_delegate for the next item, lever, or lid.
-- Omit lock_passive_arm by default so runtime auto-locks idle arms while arbitrating single-arm vs bimanual reach at Chunk 0 (0 steps / 0 tokens; never unlocks/swaps a holding arm); pass explicit lock_passive_arm=true only when holding an already-grasped object steady, or lock_passive_arm=false when known bimanual.
-- Scoped recovery & mandatory re-delegation: after coarse_handoff, monitor_takeover, passive_arm_conflict, atom_low_confidence, or partial subtask_queue, inspect receipt.next_action_guidance and receipt.handoff_state, use robot_action only for a 1..3-step local unstick/alignment, and immediately re-delegate remaining subtasks via robot_policy_delegate.
+## Bi-modal System 2 <-> Atomic VLA synergy v4.1 (StellarVLA-Atom)
+Combine closed-loop VLA execution with System 2 cognition and 3D precision using clear physical boundaries:
+- Keep Global Task (L3) by default (omit_global_task=false): omit omit_global_task on ordinary manipulation, sorting, sizing, ordering, container/compartment loading, tool use, and folding so Atom receives the native Global Task (L3) it was trained on (>80% of training samples include L3). Pass omit_global_task=true ONLY when the native task instruction is an indirect symbolic puzzle (solving an arithmetic problem, reading printed digits/words to infer a target, or playing a board game) where the task text does not directly state which physical object goes where.
+- Prefer whole_step + batch independent items (subtask_queue): prefer delegation_mode='whole_step' (default) for complete pick-and-place, container/compartment loading, folding, hanging, bimanual handoffs, and initial tool pickup/transfer; queue 2..5 follow-up subtasks in subtask_queue inside one call for multi-item sequences.
+- Scoped coarse_handoff & Do-Not-Delegate boundary: use delegation_mode='coarse_handoff' (1-stage grasp keeping {post_close}-step post-close lift, or 2-stage grasp ends_on='close' + coarse transport ends_on='none' above the opening) ONLY for solid or handle-grasped items requiring sub-centimeter terminal insertion into a tight opening/post/port where grasping the body/handle leaves the mating feature unobstructed, then finish the final 0.02..0.05 m (2..5 cm) with geometry_query + robot_action and resume robot_policy_delegate for remaining independent items. Do NOT delegate (use geometry_query + robot_action directly) for: (a) objects with an internal perforation/through-opening sliding onto a post/rod where a policy center-grasp would cover or obstruct the opening, (b) multi-tier unfastened freestanding structures/bridges where cm contact or release offset topples lower supports, or (c) steps under an instant-fail task rule.
+- Passive-arm auto-lock & Chunk-0 arbitration: omit lock_passive_arm by default so runtime auto-locks idle arms while arbitrating single-arm vs bimanual reach at Chunk 0 (0 steps / 0 tokens; never unlocks/swaps a holding arm); pass explicit lock_passive_arm=true only when holding an already-grasped object steady, or lock_passive_arm=false when known bimanual.
+- One-Strike skill recovery: inspect receipt.next_action_guidance and receipt.handoff_state. After monitor_takeover or atom_low_confidence, finish THAT failed subtask directly with robot_action rather than re-delegating the same failing motion or non-prehensile push/sweep; resume robot_policy_delegate afterwards only for separate independent objects or distinct fluid pick-and-place phases.
 """
 
 SUBTASK_QUEUE_ITEM_HELP = {
@@ -924,16 +934,21 @@ SUBTASK_QUEUE_ITEM_HELP = {
         "delegation_mode='coarse_handoff')."
     ),
     "delegation_mode": (
-        "Optional collaboration scope (default 'whole_step'): 'whole_step' (1..7 motions end-to-end) or "
-        "'coarse_handoff' (1..2 motions; stops the queue after returning handoff_state)."
+        "Optional collaboration scope (default 'whole_step', preferred for complete pick-and-place, container/"
+        "compartment loading, folding, hanging, bimanual handoffs, and initial tool transfer): 'whole_step' (1..7 "
+        "motions end-to-end) or 'coarse_handoff' (1..2 motions, ONLY for solid/handle-grasped items needing "
+        "sub-centimeter terminal insertion where the mating feature stays unobstructed; stops the queue after "
+        "returning handoff_state)."
     ),
     "lock_passive_arm": (
         "Optional boolean. Omit by default so runtime auto-locks idle arms while arbitrating single-arm vs bimanual "
         "reach at Chunk 0; pass true only to force-lock an arm holding an object, or false for known bimanual motion."
     ),
     "omit_global_task": (
-        "Optional boolean (default false). Set true to hide the episode Global Task (L3) so Atom conditions purely on "
-        "this queued sub_task (L2) and arm motions (L1)."
+        "Optional boolean (default false). Keep omitted/false on ordinary manipulation, sorting, sizing, ordering, "
+        "container/compartment loading, tool use, and folding so Atom keeps native Global Task (L3). Pass true ONLY "
+        "for indirect symbolic puzzles (arithmetic problems, reading printed digits/words to infer a target, or board "
+        "games) where the task text does not directly state which physical object goes where."
     ),
     "subtask_note": (
         "Optional short note (1..1000 chars) passed only to the camera supervisor stating expected physical end state."
@@ -961,11 +976,14 @@ FIELD_HELP_L1_SYNERGY_V4 = dict(
         "'open', or 'none')."
     ),
     delegation_mode=(
-        "Optional mode controlling collaboration scope (default 'whole_step'): 'whole_step' (primary) delegates a "
-        "complete 1..7-motion manipulation step end-to-end with terminal release verification; 'coarse_handoff' "
-        "delegates 1..2 motions — either a single grasp/lift or 2-stage grasp ('close') + coarse transport above "
-        "the opening ('none', stopping on monitor_done or kinematic settle) — and returns handoff_state (tcp_pose_m, "
-        "measured_aperture_m) for 0.02..0.05 m System 2 terminal alignment via robot_action."
+        "Optional mode controlling collaboration scope (default 'whole_step'): prefer 'whole_step' (primary, 1..7 "
+        "ordered motions end-to-end with terminal release verification) for complete pick-and-place, container/"
+        "compartment loading, folding, hanging, bimanual handoffs, and initial tool pickup/transfer. Use "
+        "'coarse_handoff' (1..2 motions — single grasp/lift, or 2-stage grasp 'close' + coarse transport above the "
+        "opening 'none' stopping on monitor_done or kinematic settle — returning handoff_state with tcp_pose_m and "
+        "measured_aperture_m for 0.02..0.05 m System 2 terminal alignment via robot_action) ONLY for solid or "
+        "handle-grasped items requiring sub-centimeter terminal insertion into a tight opening/post/port where grasping "
+        "the body/handle leaves the mating feature unobstructed."
     ),
     lock_passive_arm=(
         "Optional boolean. Omit by default so runtime auto-locks idle ('Keep still') arms while enabling Chunk-0 "
@@ -974,9 +992,13 @@ FIELD_HELP_L1_SYNERGY_V4 = dict(
         "explicit true only when holding an already-grasped object steady, or false when known bimanual."
     ),
     omit_global_task=(
-        "Optional boolean (default false). Pass true whenever the episode instruction involves reading labels, math, "
-        "counting, ordering, or board rules so you solve the logic once and Atom executes purely from plain-appearance "
-        "sub_task (L2) and arm motions (L1)."
+        "Optional boolean (default false). Keep omitted/false on ordinary manipulation, sorting, sizing, ordering, "
+        "container/compartment loading, tool use, and folding so Atom receives the native Global Task (L3) it was "
+        "trained on (>80% of training samples include L3). Pass true ONLY when the native task instruction is an "
+        "indirect symbolic puzzle (e.g., solving an arithmetic problem, reading printed digits/words to infer a "
+        "target, or playing a board game) where the task text does not directly state which physical object goes "
+        "where (e.g., pass omit_global_task=true alongside plain-appearance sub_task and arm_motion after solving the "
+        "puzzle once)."
     ),
     subtask_queue=(
         "Optional ordered array of 1..5 follow-up subtasks executed autonomously inside the same tool call whenever "
@@ -999,7 +1021,6 @@ EXAMPLES_L1_SYNERGY_V4 = [
             dict(left_arm_motion="Place the red cube onto the left mat.", left_arm_ends_on="open", right_arm_ends_on="none"),
         ],
         delegation_mode="whole_step",
-        omit_global_task=True,
         subtask_note="Red cube placed flat on the left mat after release.",
         subtask_queue=[
             dict(
@@ -1012,7 +1033,6 @@ EXAMPLES_L1_SYNERGY_V4 = [
                          left_arm_ends_on="none", right_arm_ends_on="open"),
                 ],
                 delegation_mode="whole_step",
-                omit_global_task=True,
                 subtask_note="Blue cube seated stably on the center mat.",
             ),
             dict(
@@ -1025,7 +1045,6 @@ EXAMPLES_L1_SYNERGY_V4 = [
                          left_arm_ends_on="none", right_arm_ends_on="open"),
                 ],
                 delegation_mode="whole_step",
-                omit_global_task=True,
                 subtask_note="Green cube seated stably on the right mat.",
             ),
         ],

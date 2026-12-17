@@ -423,8 +423,30 @@ def _build_empty_close_recovery_rows(current_poses, lock_targets, close_arms, op
     return rows
 
 
-def _build_next_action_guidance(receipt, settings):
-    """Factual Synergy v4 bidirectional handoff guidance after coarse_handoff, takeover, conflict, or partial queue."""
+_NON_PROGRESS_STOP_REASONS = ("monitor_takeover", "atom_low_confidence")
+
+
+def _consecutive_non_progress_count(receipt, prior_calls):
+    """Count consecutive trailing non-progress outcomes (monitor_takeover / atom_low_confidence) including ``receipt``."""
+    if receipt.get("stop_reason") not in _NON_PROGRESS_STOP_REASONS:
+        return 0
+    queue_summary = receipt.get("queue_summary")
+    if isinstance(queue_summary, dict) and (queue_summary.get("completed_subtasks") or 0) > 0:
+        # At least one earlier subtask in this call completed cleanly before the terminal failure.
+        return 1
+    count = 1
+    if isinstance(prior_calls, list):
+        for entry in reversed(prior_calls):
+            if isinstance(entry, dict) and entry.get("stop_reason") in _NON_PROGRESS_STOP_REASONS:
+                count += 1
+            else:
+                break
+    return count
+
+
+def _build_next_action_guidance(receipt, settings, prior_calls=None):
+    """Factual Synergy v4.1 handoff & One-Strike takeover guidance after coarse_handoff, takeover, low confidence,
+    conflict, or partial queue."""
     if not getattr(settings, "atom_synergy_v4", False):
         return None
     reason = receipt.get("stop_reason")
@@ -434,34 +456,48 @@ def _build_next_action_guidance(receipt, settings):
     parts = []
     if mode == "coarse_handoff" and reason in (MOTIONS_DONE, "monitor_done", "max_policy_steps"):
         parts.append(
-            "Coarse handoff returned with handoff_state; use robot_action + geometry_query only for the "
-            "1..3-step terminal alignment or insertion (final 0.02..0.05 m), then immediately re-delegate "
-            "remaining objects/subtasks via robot_policy_delegate."
+            "Coarse handoff returned with handoff_state; use robot_action + geometry_query for the "
+            "terminal alignment or insertion (final 0.02..0.05 m), then resume robot_policy_delegate "
+            "for remaining independent items/subtasks."
         )
     elif reason == "passive_arm_conflict":
         parts.append(
             "Chunk-0 passive-arm conflict aborted at 0 steps (see receipt.arm_arbitration). Re-delegate with "
             "the other arm active, omit lock_passive_arm (or set lock_passive_arm=false for bimanual steps), "
-            "or use robot_action for a 1..3-step local reposition before re-delegating."
+            "or execute this step directly with robot_action."
         )
-    elif reason == "monitor_takeover":
-        parts.append(
-            "Supervisor requested takeover on this subtask; inspect the final observation, use robot_action "
-            "only for a 1..3-step local unstick or terminal correction on THIS step, then immediately "
-            "re-delegate remaining objects/subtasks via robot_policy_delegate."
-        )
+    elif reason in _NON_PROGRESS_STOP_REASONS:
+        consecutive_non_progress = _consecutive_non_progress_count(receipt, prior_calls)
+        if consecutive_non_progress >= 2:
+            parts.append(
+                "Consecutive policy delegations ended without completion; finish the current motion phase "
+                "directly with robot_action to conserve remaining native steps, and delegate again only for "
+                "a clearly separate fluid pick-and-place object."
+            )
+        elif reason == "monitor_takeover":
+            parts.append(
+                "Supervisor requested takeover on this subtask; finish THIS failed subtask directly with "
+                "robot_action rather than re-delegating the same failing motion, then resume "
+                "robot_policy_delegate for separate independent objects or distinct fluid subtasks."
+            )
+        else:
+            parts.append(
+                "Policy confidence gate rejected this subtask; execute THIS subtask directly with "
+                "robot_action rather than re-delegating the same motion, then resume "
+                "robot_policy_delegate for separate independent objects or distinct fluid subtasks."
+            )
     if pending:
         n_rem = len(pending)
         if not parts:
             parts.append(
                 f"Subtask queue paused with {n_rem} pending subtask(s) remaining in receipt.queue_summary.pending_subtasks; "
-                "use robot_action only for a 1..3-step terminal alignment or local unstick on the stopped step, "
-                "then immediately re-delegate the remaining subtasks via robot_policy_delegate."
+                "finish the stopped subtask directly with robot_action if incomplete, then resume "
+                "robot_policy_delegate for remaining independent subtasks."
             )
         else:
             parts.append(
                 f"{n_rem} queued subtask(s) remain pending in receipt.queue_summary.pending_subtasks; "
-                "re-delegate them via robot_policy_delegate once this step is aligned/resolved."
+                "resume them via robot_policy_delegate for separate independent objects once this step is complete."
             )
     return " ".join(parts) if parts else None
 
@@ -784,7 +820,12 @@ def run_delegation(harness, args, correlation):
             )
             observer = dict(inferences=agg_inferences, chunks=agg_chunks, policy_client=last_policy_client,
                             subtask_observers=sub_observers, **({"tail_frames": last_tail} if last_tail else {}))
-        guidance = _build_next_action_guidance(receipt, settings)
+        prior_calls = None
+        if getattr(settings, "atom_synergy_v4", False):
+            ep_summary = store.read_state("runtime", "policy_delegation")
+            if isinstance(ep_summary, dict):
+                prior_calls = ep_summary.get("calls")
+        guidance = _build_next_action_guidance(receipt, settings, prior_calls=prior_calls)
         if guidance is not None:
             receipt["next_action_guidance"] = guidance
         receipt["action_budget"] = harness.action_budget()

@@ -234,17 +234,27 @@ class SynergyV4ConfigSchemaAndPromptsTests(unittest.TestCase):
             self.assertIn(req_field, q_props, req_field)
             self.assertTrue(q_props[req_field].get("description"), req_field)
 
-        # All 3 generic v4 examples must validate cleanly:
+        # All 3 generic v4 examples must validate cleanly, and Example 0 must NOT hardcode omit_global_task=True:
         self.assertEqual(len(schema["examples"]), 3)
         for ex in schema["examples"]:
             registry.validate("robot_policy_delegate", ex, role="actor")
+            self.assertNotIn("omit_global_task", ex)
+            for q_item in ex.get("subtask_queue") or ():
+                self.assertNotIn("omit_global_task", q_item)
 
-        # Prompts cover all 4 M4 pillars and contain ZERO benchmark task names / forbidden tokens / task nouns:
+        # Prompts cover all v4.1 calibrated boundary pillars and contain ZERO benchmark task names / forbidden tokens / task nouns:
         desc = spec.definition["description"]
         dev = delegation_gate.developer_instructions(cfg)
-        for needle in ("omit_global_task=true", "subtask_queue", "coarse_handoff", "lock_passive_arm", "0.02..0.05 m"):
-            self.assertIn(needle, desc)
-            self.assertIn(needle, dev)
+        for needle in (
+            "omit_global_task=false", "omit_global_task=true", "indirect symbolic puzzle",
+            "whole_step", "subtask_queue", "coarse_handoff", "lock_passive_arm", "0.02..0.05 m",
+            "perforation", "multi-tier unfastened freestanding", "One-Strike",
+        ):
+            self.assertIn(needle, desc, needle)
+            self.assertIn(needle, dev, needle)
+        for old_nag in ("1..3-step", "immediately re-delegate", "Mandatory Return"):
+            self.assertNotIn(old_nag, desc, old_nag)
+            self.assertNotIn(old_nag, dev, old_nag)
         blob = " ".join((
             desc, dev,
             json.dumps(atom_delegation_gate.FIELD_HELP_L1_SYNERGY_V4),
@@ -254,7 +264,8 @@ class SynergyV4ConfigSchemaAndPromptsTests(unittest.TestCase):
         for task_name in (
             "make_toast", "fold_clothes", "arrange_largest_number", "hang_mugs", "stack_bowls",
             "sweep_blocks", "plug_in_charger", "fasten_screws", "organize_table", "classify_objects",
-            "insert_peg", "RoboDojo",
+            "insert_peg", "build_tower", "play_stacking_toy", "fill_pen_holder", "pack_objects_into_box",
+            "RoboDojo",
         ):
             self.assertNotIn(task_name.lower(), blob.lower(), task_name)
         from robocoliseum_fixtures import forbidden_tokens_in
@@ -918,6 +929,149 @@ class M5AdaptiveBudgetExtensionTests(DelegationFixture):
         r_res = self.delegate(harness_res, call="ext-res", sub_task=SUB, left_arm_motion="Push lever.", **ends("none")).data["receipt"]
         self.assertEqual(r_res["policy_steps_used"], 48)
         self.assertNotIn("adaptive_budget_extended_steps", r_res)
+
+
+class V41GuidanceAndCircuitBreakerTests(DelegationFixture):
+    def test_one_strike_takeover_low_conf_circuit_breaker_and_compliance(self):
+        cfg_v4 = Config.from_dict(dict(
+            features=dict(wall_oss=True),
+            wall_oss=dict(V4_BASE, server_url="ws://127.0.0.1:19655"),
+        )).wall_oss
+        cfg_v3 = Config.from_dict(dict(
+            features=dict(wall_oss=True),
+            wall_oss=dict(V4_BASE, atom_synergy_v4=False, server_url="ws://127.0.0.1:19655"),
+        )).wall_oss
+
+        # v3 emits no v4 guidance:
+        self.assertIsNone(delegation._build_next_action_guidance(
+            dict(stop_reason="monitor_takeover", delegation_mode="whole_step"), cfg_v3
+        ))
+
+        # 1) First monitor_takeover -> One-Strike guidance (no 1..3-step nagging):
+        g_tk1 = delegation._build_next_action_guidance(
+            dict(stop_reason="monitor_takeover", delegation_mode="whole_step"), cfg_v4, prior_calls=[]
+        )
+        self.assertIn("Supervisor requested takeover", g_tk1)
+        self.assertIn("finish THIS failed subtask directly with robot_action", g_tk1)
+        self.assertNotIn("1..3-step", g_tk1)
+
+        # 2) First atom_low_confidence -> One-Strike confidence guidance:
+        g_lc1 = delegation._build_next_action_guidance(
+            dict(stop_reason="atom_low_confidence", delegation_mode="whole_step"), cfg_v4, prior_calls=[]
+        )
+        self.assertIn("Policy confidence gate rejected", g_lc1)
+        self.assertIn("execute THIS subtask directly with robot_action", g_lc1)
+
+        # 3) Second consecutive non-progress (takeover->takeover, takeover->low_conf, low_conf->takeover) -> circuit breaker:
+        for prev_reason, curr_reason in (
+            ("monitor_takeover", "monitor_takeover"),
+            ("monitor_takeover", "atom_low_confidence"),
+            ("atom_low_confidence", "monitor_takeover"),
+            ("atom_low_confidence", "atom_low_confidence"),
+        ):
+            with self.subTest(prev=prev_reason, curr=curr_reason):
+                g_cb = delegation._build_next_action_guidance(
+                    dict(stop_reason=curr_reason, delegation_mode="whole_step"),
+                    cfg_v4,
+                    prior_calls=[dict(stop_reason="motions_done"), dict(stop_reason=prev_reason)],
+                )
+                self.assertIn("Consecutive policy delegations ended without completion", g_cb)
+                self.assertIn("finish the current motion phase directly with robot_action", g_cb)
+
+        # 4) Clean motions_done breaks the streak -> next monitor_takeover is back to One-Strike:
+        g_reset = delegation._build_next_action_guidance(
+            dict(stop_reason="monitor_takeover", delegation_mode="whole_step"),
+            cfg_v4,
+            prior_calls=[dict(stop_reason="monitor_takeover"), dict(stop_reason="motions_done")],
+        )
+        self.assertIn("Supervisor requested takeover", g_reset)
+        self.assertNotIn("Consecutive policy delegations", g_reset)
+
+        # 5) Partial subtask_queue with >= 1 completed subtask breaks prior takeover streak:
+        g_q_prog = delegation._build_next_action_guidance(
+            dict(
+                stop_reason="monitor_takeover",
+                delegation_mode="whole_step",
+                queue_summary=dict(completed_subtasks=1, pending_subtasks=[dict(index=2, sub_task="Step 2.")]),
+            ),
+            cfg_v4,
+            prior_calls=[dict(stop_reason="monitor_takeover")],
+        )
+        self.assertIn("Supervisor requested takeover", g_q_prog)
+        self.assertNotIn("Consecutive policy delegations", g_q_prog)
+        self.assertIn("1 queued subtask(s) remain pending", g_q_prog)
+
+        # 6) coarse_handoff completion keeps terminal alignment + resume guidance:
+        for ok_reason in ("motions_done", "monitor_done"):
+            g_ch = delegation._build_next_action_guidance(
+                dict(stop_reason=ok_reason, delegation_mode="coarse_handoff"), cfg_v4
+            )
+            self.assertIn("robot_action + geometry_query", g_ch)
+            self.assertIn("0.02..0.05 m", g_ch)
+            self.assertIn("robot_policy_delegate", g_ch)
+
+        # 7) All guidance strings are free of forbidden tokens and benchmark task nouns:
+        from robocoliseum_fixtures import forbidden_tokens_in
+        from test_policy_delegation import PickPlaceV9Check
+        samples = [
+            g_tk1, g_lc1, g_reset, g_q_prog,
+            delegation._build_next_action_guidance(
+                dict(stop_reason="monitor_takeover", delegation_mode="whole_step"),
+                cfg_v4, prior_calls=[dict(stop_reason="monitor_takeover")],
+            ),
+            delegation._build_next_action_guidance(
+                dict(stop_reason="motions_done", delegation_mode="coarse_handoff"), cfg_v4,
+            ),
+            delegation._build_next_action_guidance(
+                dict(stop_reason="passive_arm_conflict", delegation_mode="whole_step"), cfg_v4,
+            ),
+            delegation._build_next_action_guidance(
+                dict(stop_reason="safety_stop", delegation_mode="whole_step",
+                     queue_summary=dict(completed_subtasks=0, pending_subtasks=[dict(index=1, sub_task="Step 1.")])),
+                cfg_v4,
+            ),
+        ]
+        all_guidance = " ".join(samples)
+        self.assertEqual(forbidden_tokens_in(all_guidance), [])
+        for noun in PickPlaceV9Check.NOUNS:
+            self.assertIsNone(re.search(rf"\b{noun}(e?s)?\b", all_guidance, re.I), noun)
+
+    def test_episode_two_consecutive_takeovers_trigger_circuit_breaker_and_reset_on_done(self):
+        def handler(call):
+            rows = [_make_row(left_xyz=(0.1 + 0.008 * i, 0.2, 0.3), left_g=1.0) for i in range(32)]
+            return dict(status="inference_completed", actions=rows, chunk_length=32, sim_frame=call["index"] * 24)
+
+        policy = FlexibleAtomPolicy(handler)
+        harness, _ = self.harness(
+            temporary(self), policy, robot_class=ScriptedV4Robot,
+            wall_oss=dict(V4_BASE, atom_empty_close_retry_max=0, monitor_adaptive=False,
+                          monitor_min_takeover_steps=0, monitor_takeover_consecutive=1,
+                          atom_l1_monitor_every_chunks=1),
+        )
+        harness.tool_registry = create_registry((), runtime=harness)
+        harness.delegate_monitor = FakeMonitor(["takeover", "takeover", "done", "takeover"])
+
+        # Call 1: first monitor_takeover -> One-Strike guidance
+        r1 = self.delegate(harness, call="ep-tk1", sub_task="Push item.", left_arm_motion="Push item.", **ends("none")).data["receipt"]
+        self.assertEqual(r1["stop_reason"], "monitor_takeover")
+        self.assertIn("Supervisor requested takeover", r1["next_action_guidance"])
+        self.assertNotIn("Consecutive policy delegations", r1["next_action_guidance"])
+
+        # Call 2: second consecutive monitor_takeover -> circuit-breaker guidance
+        r2 = self.delegate(harness, call="ep-tk2", sub_task="Push item.", left_arm_motion="Push item.", **ends("none")).data["receipt"]
+        self.assertEqual(r2["stop_reason"], "monitor_takeover")
+        self.assertIn("Consecutive policy delegations ended without completion", r2["next_action_guidance"])
+
+        # Call 3: clean monitor_done -> no takeover guidance, resets consecutive streak
+        r3 = self.delegate(harness, call="ep-ok3", sub_task="Press button.", left_arm_motion="Press button.", **ends("none")).data["receipt"]
+        self.assertEqual(r3["stop_reason"], "monitor_done")
+        self.assertNotIn("next_action_guidance", r3)
+
+        # Call 4: monitor_takeover after clean completion -> back to One-Strike guidance
+        r4 = self.delegate(harness, call="ep-tk4", sub_task="Push item.", left_arm_motion="Push item.", **ends("none")).data["receipt"]
+        self.assertEqual(r4["stop_reason"], "monitor_takeover")
+        self.assertIn("Supervisor requested takeover", r4["next_action_guidance"])
+        self.assertNotIn("Consecutive policy delegations", r4["next_action_guidance"])
 
 
 if __name__ == "__main__":
