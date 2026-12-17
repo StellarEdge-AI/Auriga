@@ -250,8 +250,11 @@ def atom_settings(settings):
             getattr(settings, "atom_l1_post_close_steps", 0), getattr(settings, "atom_per_call_omit", True),
             getattr(settings, "atom_l1_min_motions", 1) if gripper else 1,
             getattr(settings, "atom_l1_hold_steps", 0) if gripper else 0) + (
-        # wall_oss.atom_grasp_snap != off adds element 9 (the grasp point fields); absent otherwise.
-        (True,) if gripper and getattr(settings, "atom_grasp_snap", "off") != "off" else ())
+        # wall_oss.atom_grasp_snap != off adds element 9 (the grasp point fields): (largest shift in metres, proximity
+        # gate in metres, 0 = none), stated in the field help; absent otherwise.
+        ((float(getattr(settings, "atom_grasp_snap_max_shift_m", 0.10)),
+          float(getattr(settings, "atom_grasp_snap_near_m", 0.0))),)
+        if gripper and getattr(settings, "atom_grasp_snap", "off") != "off" else ())
 
 
 def developer_instructions(config):

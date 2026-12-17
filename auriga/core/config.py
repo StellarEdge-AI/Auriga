@@ -799,7 +799,8 @@ class WallOssConfig(Section):
     # = nothing; 'shadow' = robot_policy_delegate offers left_grasp_point_m / right_grasp_point_m (the actor's grasp
     # centre for an arm whose first motion ends on close) and every chunk records the shift it would get; 'exec' = as
     # shadow, and the arm's executed rows of the first motion are shifted so that the policy's grasp row reaches that
-    # point (capped at 10 cm; orientation and gripper unchanged).
+    # point (capped at atom_grasp_snap_max_shift_m; orientation and gripper unchanged). The field help states the cap
+    # and the gate (atom_delegation_gate.grasp_point_help).
     atom_grasp_snap: str = option('off', choices=('off', 'shadow', 'exec'))
     # atom_grasp_snap: largest shift applied (metres), and the gate: shift only when the policy's predicted grasp row is
     # already within this distance of the actor's point (0 = always). A/B 2026-12-09 (atom-bench coarse60, 119 pairs):

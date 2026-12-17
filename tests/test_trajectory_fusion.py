@@ -198,6 +198,34 @@ class GraspSnapConfigCheck(unittest.TestCase):
                 wall_oss_atom=delegation_gate.atom_settings(s))}["robot_policy_delegate"]
             self.assertEqual("left_grasp_point_m" in item["inputSchema"]["properties"], present, mode)
 
+    def help_text(self, **snap):
+        from auriga.cortex.context import delegation_gate
+        from auriga.runtime.tools.definitions import public_definitions
+        s = Config.from_dict(dict(features=dict(wall_oss=True),
+                                  wall_oss=dict(GRIP, server_url="ws://h:1", atom_grasp_snap="exec", **snap))).wall_oss
+        item = {e["name"]: e for e in public_definitions(
+            wall_oss_gate=s.gate, wall_oss_call_budget=delegation_gate.published_budget(s),
+            wall_oss_monitor=(delegation_gate.monitor_steps(s), s.monitor_takeover_consecutive, s.call_budget_fraction),
+            wall_oss_atom=delegation_gate.atom_settings(s))}["robot_policy_delegate"]
+        # The published input schema: the field help becomes each property's description.
+        props = item["inputSchema"]["properties"]
+        return props["left_grasp_point_m"]["description"], props["right_grasp_point_m"]["description"]
+
+    def test_field_help_states_the_runs_cap_and_gate(self):
+        # Defaults: the text from before the cap and the gate existed (10 cm, no gate).
+        left, right = self.help_text()
+        self.assertIn("shifted by at most 10 cm so that it reaches this point.", left)
+        self.assertNotIn("only when", left)
+        self.assertIn("the right arm's first motion", right)
+        # The configured cap and gate, as the loop applies them (snap_rows max_shift, delta_norm_m > near).
+        left, _ = self.help_text(atom_grasp_snap_max_shift_m=0.02, atom_grasp_snap_near_m=0.05)
+        self.assertIn("shifted by at most 2 cm so that it reaches this point, and only when the policy's own grasp "
+                      "position is already within 5 cm of it.", left)
+        self.assertNotIn("10 cm", left)
+        left, _ = self.help_text(atom_grasp_snap_max_shift_m=0.025)
+        self.assertIn("at most 2.5 cm so that", left)
+        self.assertNotIn("only when", left)
+
 
 class GraspSnapLoopCheck(DelegationFixture):
     def run_mode(self, mode, **extra):
