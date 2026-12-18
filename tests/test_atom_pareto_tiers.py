@@ -210,6 +210,21 @@ class ParetoConfigAndPresetTests(unittest.TestCase):
                 tier="pure_vla", calls=None, fin=False, effort="low", self_briefing=False,
                 ext_perc=False, block=2, imgs=4, max_steps=1400, frac=1.0,
             ),
+            "exp-pareto-p3-macro-10turn.json": dict(
+                tier="vla_primary", calls=10, fin=True, effort="low", self_briefing=False,
+                ext_perc=False, block=2, imgs=8, max_steps=2000, frac=0.8, mon=4, l1_mon=None,
+                takeover_consec=2, min_takeover=0, gate="pickplace_v9",
+            ),
+            "exp-pareto-p2-macro-26turn.json": dict(
+                tier="balanced", calls=26, fin=True, effort="medium", self_briefing=False,
+                ext_perc=True, block=4, imgs=16, max_steps=2000, frac=0.8, mon=4, l1_mon=None,
+                takeover_consec=2, min_takeover=0, gate="pickplace_v9",
+            ),
+            "exp-pareto-p1-macro-full.json": dict(
+                tier=None, calls=None, fin=False, effort="high", self_briefing=True,
+                ext_perc=True, block=10, imgs=60, max_steps=2000, frac=0.8, mon=4, l1_mon=None,
+                takeover_consec=2, min_takeover=0, gate="pickplace_v9",
+            ),
         }
         for filename, spec in expected.items():
             raw = (REPO / "configs" / filename).read_text()
