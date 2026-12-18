@@ -893,7 +893,8 @@ SYNERGY_V4_TOOL_TEMPLATE = (
     "deferred until {min_takeover} steps; {streak} consecutive takeover verdict(s) stop the call), bounded to at most "
     "{fraction}% of remaining native steps (base {steps} steps per motion). "
     "One-Strike recovery: read receipt.next_action_guidance and receipt.handoff_state after every call. After "
-    "monitor_takeover or atom_low_confidence, finish THAT failed subtask directly with robot_action (do NOT repeatedly "
+    "monitor_takeover, finish THAT failed subtask yourself with robot_action, and for the rest of the episode do steps "
+    "like it yourself. After atom_low_confidence, finish THAT subtask directly with robot_action (do NOT repeatedly "
     "re-delegate the same failing motion or non-prehensile push/sweep); resume robot_policy_delegate afterwards only "
     "for separate independent objects or distinct fluid pick-and-place phases."
 )
@@ -905,7 +906,7 @@ Combine closed-loop VLA execution with System 2 cognition and 3D precision using
 - Prefer whole_step + batch independent items (subtask_queue): prefer delegation_mode='whole_step' (default) for complete pick-and-place, container/compartment loading, folding, hanging, bimanual handoffs, and initial tool pickup/transfer; queue 2..5 follow-up subtasks in subtask_queue inside one call for multi-item sequences.
 - Scoped coarse_handoff & Do-Not-Delegate boundary: use delegation_mode='coarse_handoff' (1-stage grasp keeping {post_close}-step post-close lift, or 2-stage grasp ends_on='close' + coarse transport ends_on='none' above the opening) ONLY for solid or handle-grasped items requiring sub-centimeter terminal insertion into a tight opening/post/port where grasping the body/handle leaves the mating feature unobstructed, then finish the final 0.02..0.05 m (2..5 cm) with geometry_query + robot_action and resume robot_policy_delegate for remaining independent items. Do NOT delegate (use geometry_query + robot_action directly) for: (a) objects with an internal perforation/through-opening sliding onto a post/rod where a policy center-grasp would cover or obstruct the opening, (b) multi-tier unfastened freestanding structures/bridges where cm contact or release offset topples lower supports, or (c) steps under an instant-fail task rule.
 - Passive-arm auto-lock & Chunk-0 arbitration: omit lock_passive_arm by default so runtime auto-locks idle arms while arbitrating single-arm vs bimanual reach at Chunk 0 (0 steps / 0 tokens; never unlocks/swaps a holding arm); pass explicit lock_passive_arm=true only when holding an already-grasped object steady, or lock_passive_arm=false when known bimanual.
-- One-Strike skill recovery: inspect receipt.next_action_guidance and receipt.handoff_state. After monitor_takeover or atom_low_confidence, finish THAT failed subtask directly with robot_action rather than re-delegating the same failing motion or non-prehensile push/sweep; resume robot_policy_delegate afterwards only for separate independent objects or distinct fluid pick-and-place phases.
+- One-Strike skill recovery: inspect receipt.next_action_guidance and receipt.handoff_state. After monitor_takeover, finish THAT failed subtask yourself with robot_action, and for the rest of the episode do steps like it yourself. After atom_low_confidence, finish THAT subtask directly with robot_action rather than re-delegating the same failing motion or non-prehensile push/sweep; resume robot_policy_delegate afterwards only for separate independent objects or distinct fluid pick-and-place phases.
 """
 
 SUBTASK_QUEUE_ITEM_HELP = {

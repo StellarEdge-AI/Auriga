@@ -483,8 +483,8 @@ def _build_next_action_guidance(receipt, settings, prior_calls=None):
         elif reason == "monitor_takeover":
             parts.append(
                 "Supervisor requested takeover on this subtask; finish THIS failed subtask directly with "
-                "robot_action rather than re-delegating the same failing motion, then resume "
-                "robot_policy_delegate for separate independent objects or distinct fluid subtasks."
+                "robot_action, and for the rest of the episode do steps like it yourself; "
+                "robot_policy_delegate remains available for steps that are not like it."
             )
         else:
             parts.append(
@@ -499,6 +499,12 @@ def _build_next_action_guidance(receipt, settings, prior_calls=None):
                 f"Subtask queue paused with {n_rem} pending subtask(s) remaining in receipt.queue_summary.pending_subtasks; "
                 "finish the stopped subtask directly with robot_action if incomplete, then resume "
                 "robot_policy_delegate for remaining independent subtasks."
+            )
+        elif reason == "monitor_takeover":
+            parts.append(
+                f"{n_rem} queued subtask(s) remain pending in receipt.queue_summary.pending_subtasks; "
+                "do the pending ones that are steps like the failed one yourself, and resume the others via "
+                "robot_policy_delegate once this step is complete."
             )
         else:
             parts.append(
