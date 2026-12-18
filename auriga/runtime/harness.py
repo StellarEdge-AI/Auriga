@@ -221,6 +221,8 @@ class Harness:
         # Guards decision_reminder_due: the session reports resets on its relay/reader thread while tool workers
         # (possibly several in parallel) consume the flag in handle_tool.
         self._decision_reminder_lock = threading.Lock()
+        self._finalize_lock = threading.Lock()
+        self._initial_arm_poses = None
         self.robot_lock = threading.Lock()
         self.policy_lock = threading.Lock()
         self.cancel = threading.Event()
@@ -297,9 +299,74 @@ class Harness:
         return observation
 
     def capture_home_reference(self, observation):
+        from .pareto_finalizer import extract_arm_ee_poses
+        poses = extract_arm_ee_poses(self.store, observation)
+        self._initial_arm_poses = poses if len(poses) == 2 else None
         if self.home_check is not None:
             self.home_check.capture_initial(observation)
             self.store.event("completion_guidance.home_reference", self.home_check.reference_record())
+
+    def native_ended(self):
+        """True once the native simulator episode has reached its terminal condition."""
+        if self.episode_done.is_set():
+            return True
+        if isinstance(self.episode_terminal, dict) and self.episode_terminal.get("ended") is True:
+            return True
+        try:
+            terminal = self.store.read_state("runtime", "native_episode")
+        except Exception:
+            return False
+        return isinstance(terminal, dict) and terminal.get("ended") is True
+
+    def completed_actor_calls(self):
+        """Completed usable actor LLM calls in this episode (live relay count or recorded state)."""
+        proxy_count = getattr(getattr(self, "model_proxy", None), "request_count", None)
+        if type(proxy_count) is int and proxy_count >= 0:
+            return proxy_count
+        try:
+            requests = self.store.read_state("runtime", "model_requests")
+            if isinstance(requests, dict) and type(requests.get("completed_calls")) is int:
+                return requests["completed_calls"]
+            relay = self.store.read_state("runtime", "model_usage_relay")
+            if isinstance(relay, dict) and type(relay.get("calls")) is int:
+                return relay["calls"]
+        except Exception:
+            pass
+        return 0
+
+    def should_finalize_on_call_cap(self):
+        """True when Pareto call-cap finalization is armed, the actor-call cap is reached, and no infra error exists."""
+        settings = getattr(self.config, "wall_oss", None)
+        if not getattr(settings, "atom_finalize_on_call_cap", False):
+            return False
+        cap = getattr(settings, "atom_max_actor_calls", None)
+        if type(cap) is not int or cap < 1:
+            return False
+        if getattr(getattr(self, "model_proxy", None), "transport_blocked", False) is True:
+            return False
+        from .supervision import robot_native_failure
+        if robot_native_failure(self) is not None:
+            return False
+        return self.completed_actor_calls() >= cap
+
+    def _should_finalize_after_tool(self, name, args, before_native):
+        if not self.should_finalize_on_call_cap() or self.native_ended() or not self.accepting or self.cancel.is_set():
+            return False
+        if name in ("robot_policy_delegate", "robot_wait", "robot_policy_step"):
+            return True
+        if name == "robot_action":
+            mode = args.get("mode", "preview")
+            return mode in ("execute", "direct", "execute_if_clean") or (
+                mode == "preview" and bool(args.get("auto_execute_if_clean"))
+            )
+        if name == "program_run":
+            return self.native_action_count > before_native
+        return False
+
+    def finalize_to_native_terminal(self, *, reason="atom_pareto_call_cap", correlation=None):
+        """Advance physics cleanly through ``Harness.execute`` until ``native_episode.ended == True``."""
+        from .pareto_finalizer import finalize_to_native_terminal as _finalize
+        return _finalize(self, reason=reason, correlation=correlation)
 
     def _evaluator_boundary(self, value, location, correlation=None):
         """Under a compliant condition (``self.compliance``), raise ``ValueError(EVALUATOR_FIELD_ERROR)`` when
@@ -770,11 +837,15 @@ class Harness:
             if terminal.get("ended") and not self.episode_done.is_set():
                 self.episode_terminal = terminal
                 self.accepting = False
-                if self.compliance and not self._close_model_admission():
-                    # Fail closed: the relay may still admit model requests after the terminal, so the condition's
-                    # boundary does not hold. Stop at once (no admission, a running action cancelled); the run is
-                    # reported as an infrastructure failure (admission_failure) and is not scored.
-                    self.request_stop()
+                if self.compliance:
+                    if not self._close_model_admission():
+                        # Fail closed: the relay may still admit model requests after the terminal, so the condition's
+                        # boundary does not hold. Stop at once (no admission, a running action cancelled); the run is
+                        # reported as an infrastructure failure (admission_failure) and is not scored.
+                        self.request_stop()
+                elif (getattr(getattr(self.config, "wall_oss", None), "atom_finalize_on_call_cap", False)
+                      and getattr(self, "model_proxy", None) is not None):
+                    self._close_model_admission("native_episode_ended")
                 reference = self.store.put_artifact(canonical(terminal).encode(), "native_terminal", "application/json", "observer")
                 self.store.event("environment.ended", {"result_ref": reference}, source="private_evaluator")
                 if self.compliance and type(terminal.get("success")) is bool:
@@ -1153,6 +1224,7 @@ class Harness:
             correlation['actor_log_delivery'] = True
         self.store.save("tool_call", params["callId"], dict(params=params, correlation=correlation,
                         tool_call_id_source=params.get("callIdSource", "native_callId")))
+        before_native = self.native_action_count
         try:
             result = self.invoke(name, self.actor_output.restore(args), correlation, role="actor")
             response = self.actor_output.present(result, tool=name)
@@ -1168,6 +1240,8 @@ class Harness:
             raise
         if not response.get('success', False):
             self._invalidate_actor_delivery(params['callId'])
+        if self._should_finalize_after_tool(name, args, before_native):
+            self.finalize_to_native_terminal(reason="atom_pareto_call_cap", correlation=correlation)
         return self._deliver_decision_reminder(response, correlation)
 
     def _invalidate_actor_delivery(self, call_id):

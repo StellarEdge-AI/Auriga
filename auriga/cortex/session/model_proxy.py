@@ -58,6 +58,7 @@ PROVIDER_UNAVAILABLE = "provider_unavailable"
 # constructor (the --http-worker script never imports the config); ``None`` means no cap (model.max_completed_responses null).
 DEFAULT_REQUEST_BUDGET = object()
 MIN_TRIM_IMAGE_LIMIT = 24
+MIN_ANCHOR_TRIM_IMAGE_LIMIT = 4
 MAX_CLIENT_BODY_BYTES = 128 * 1024 * 1024  # declared client request body bound (bytes)
 # Seconds a refused request's declared body may take to arrive while the relay drains it before
 # answering (so the client reads the refusal instead of a broken pipe); then the answer is sent anyway.
@@ -839,7 +840,8 @@ class ModelRequestProxy:
         if image_trim_mode not in ("window", "anchor_preserving"):
             raise ValueError("model_proxy_invalid_image_trim_mode")
         self.image_trim_mode = image_trim_mode
-        if type(max_inline_images) is not int or not (max_inline_images == 0 or max_inline_images >= MIN_TRIM_IMAGE_LIMIT):
+        min_limit = MIN_ANCHOR_TRIM_IMAGE_LIMIT if image_trim_mode == "anchor_preserving" else MIN_TRIM_IMAGE_LIMIT
+        if type(max_inline_images) is not int or not (max_inline_images == 0 or max_inline_images >= min_limit):
             raise ValueError("model_proxy_invalid_inline_image_limit")
         self.max_inline_images = max_inline_images
         if transport_recovery is not None:
@@ -889,6 +891,9 @@ class ModelRequestProxy:
         # number of generation/auxiliary requests refused since.
         self.admission_closed = None
         self.admission_refusals = 0
+        # Optional Pareto soft actor-call cap (wall_oss.atom_max_actor_calls + atom_finalize_on_call_cap): when set,
+        # once request_count reaches admission_call_cap any subsequent generation request closes admission cleanly.
+        self.admission_call_cap = None
         self.server = self.thread = self.base_url = None
         self.callbacks = queue.Queue()
         self.callback_thread = None
@@ -1954,29 +1959,33 @@ class ModelRequestProxy:
         bytes_over = len(encoded) > wire.body_limit_bytes
         count_over = bool(limit) and image_count(working) > limit
         reason = "body_bytes_and_image_count" if bytes_over and count_over else "image_count" if count_over else "body_bytes"
-        if self.image_trim and (bytes_over or count_over) and total_images > 8:
+        min_total_to_trim = min(8, limit) if (self.image_trim_mode == "anchor_preserving" and limit) else 8
+        if self.image_trim and (bytes_over or count_over) and total_images > min_total_to_trim:
             if self.image_trim_mode == "anchor_preserving":
                 # Keep the initial observation anchor pinned (never splice backward into an already-cached prefix
                 # unless forward eviction cannot satisfy the hard provider limit) and clear generous headroom in
                 # one monotonic forward advance of watermark.
                 target_bytes = wire.trim_target_bytes * 3 // 4
-                target_images = max(8, limit // 2) if limit else 0
-                anchor_candidates = [b for b in step_boundaries if 0 < b < total_images - 8]
+                tail_keep = min(8, max(3, limit // 2)) if limit else 8
+                min_tail = min(6, max(3, limit // 2)) if limit else 6
+                target_images = max(8 if (not limit or limit >= 16) else min_tail, limit // 2) if limit else 0
+                anchor_candidates = [b for b in step_boundaries if 0 < b < total_images - tail_keep]
                 pinned_anchor = anchor_candidates[0] if anchor_candidates else 0
                 if watermark == 0:
                     start_idx = pinned_anchor
-                tail_candidates = [b for b in step_boundaries if b <= total_images - 8]
-                new_wm = max(watermark, tail_candidates[-1] if tail_candidates else max(0, total_images - 8))
-                if new_wm > watermark and new_wm - watermark < 12:
-                    wider = [b for b in step_boundaries if b <= total_images - 6]
+                tail_candidates = [b for b in step_boundaries if b <= total_images - tail_keep]
+                new_wm = max(watermark, tail_candidates[-1] if tail_candidates else max(0, total_images - tail_keep))
+                min_step_advance = min(12, max(3, limit)) if limit else 12
+                if new_wm > watermark and new_wm - watermark < min_step_advance:
+                    wider = [b for b in step_boundaries if b <= total_images - min_tail]
                     if wider and wider[-1] > new_wm:
                         new_wm = wider[-1]
                 watermark = max(start_idx, new_wm)
                 working, encoded, image_stats = render(start_idx, watermark)
                 while ((bytes_over and len(encoded) > target_bytes)
                        or (count_over and image_count(working) > target_images)):
-                    if total_images - watermark > 6:
-                        watermark = min(total_images - 6, max(watermark + 6, total_images - 6))
+                    if total_images - watermark > min_tail:
+                        watermark = min(total_images - min_tail, max(watermark + min_tail, total_images - min_tail))
                     elif start_idx > 0:
                         start_idx = 0
                     else:
@@ -2355,6 +2364,10 @@ class ModelRequestProxy:
                     native_thread_id, registered = self.attribution(wire)
                     # The continuity tracker's thread: the client's own key, never remapped when unregistered.
                     chain_thread = self.wire_thread(wire) or owner.default_thread_id or ""
+                    if (actor and owner.admission_closed is None and owner.admission_call_cap is not None
+                            and owner.request_count >= owner.admission_call_cap):
+                        owner.admission_closed = dict(reason="atom_pareto_call_cap", cancelled_calls=0)
+                        owner._record("model_admission_closed", **owner.admission_closed)
                     if owner.admission_closed is not None:
                         owner._refuse_closed(native_thread_id, route.endpoint, binding)
                         refusal = "episode_closed"

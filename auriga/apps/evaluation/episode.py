@@ -72,6 +72,14 @@ async def wait_benchmark(workbench, shutdown):
         if finished and session.state == "disconnected":
             raise RuntimeError("benchmark_actor_disconnected")
         if not finished or session.state != "completed":
+            if (not shutdown.is_set() and not harness.episode_done.is_set()
+                    and callable(getattr(harness, "should_finalize_on_call_cap", None))
+                    and harness.should_finalize_on_call_cap()
+                    and harness.accepting and not harness.active_action
+                    and not workbench.current_unknown_actions() and not program_state()['blocked']):
+                await asyncio.to_thread(harness.finalize_to_native_terminal, reason="atom_pareto_call_cap")
+                if harness.episode_done.is_set():
+                    harness.wait_stop_reason = "native_episode_ended"
             return finished
         if harness.episode_done.is_set() or model_budget_exhausted(session):
             continue  # A terminal callback may race the completed-turn event.
@@ -91,6 +99,13 @@ async def wait_benchmark(workbench, shutdown):
             if (shutdown.is_set() or not harness.accepting or workbench.current_unknown_actions()
                     or harness.active_action or program_state()['blocked']):
                 harness.wait_stop_reason = "harness_stop_before_continuation"
+                return False
+            if (not harness.episode_done.is_set()
+                    and callable(getattr(harness, "should_finalize_on_call_cap", None))
+                    and harness.should_finalize_on_call_cap()):
+                await asyncio.to_thread(harness.finalize_to_native_terminal, reason="atom_pareto_call_cap")
+                harness.wait_stop_reason = ("native_episode_ended" if harness.episode_done.is_set()
+                                            else "atom_pareto_call_cap")
                 return False
             previous_turn = session.turn_id
             if policy.text is None:
@@ -137,6 +152,13 @@ async def wait_benchmark(workbench, shutdown):
             if (shutdown.is_set() or not harness.accepting or workbench.current_unknown_actions()
                     or harness.active_action or program_state()['blocked']):
                 harness.wait_stop_reason = "harness_stop_before_continuation"
+                return False
+            if (not harness.episode_done.is_set()
+                    and callable(getattr(harness, "should_finalize_on_call_cap", None))
+                    and harness.should_finalize_on_call_cap()):
+                await asyncio.to_thread(harness.finalize_to_native_terminal, reason="atom_pareto_call_cap")
+                harness.wait_stop_reason = ("native_episode_ended" if harness.episode_done.is_set()
+                                            else "atom_pareto_call_cap")
                 return False
             if observation and observation["triggered"]:
                 harness.wait_stop_reason = ACTOR_PROGRESS_REASON if bounded else ACTOR_STALL_REASON

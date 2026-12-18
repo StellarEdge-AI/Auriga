@@ -317,8 +317,12 @@ class Workbench(WorkbenchRoutes):
         install_storage(self.harness, self.config)
         self._adapter.bind_robot(self.robot, self.harness)
         if resume: self.harness.accepting=True  # Fresh environment generation; old unknown receipts remain immutable.
-        self.session = create_session(self.config, self.root, self.store, self.harness.handle_tool,
-                                      price_card=price_card, task_planning=self.harness.task_planning)
+        if getattr(self.config.wall_oss, "atom_pareto_tier", None) == "pure_vla" and not replay:
+            from ...cortex.session.pure_vla import PureVlaSession
+            self.session = PureVlaSession(self.config, self.root, self.store, self.harness, price_card=price_card)
+        else:
+            self.session = create_session(self.config, self.root, self.store, self.harness.handle_tool,
+                                          price_card=price_card, task_planning=self.harness.task_planning)
         codex_backend = self._backend_kind() == "codex"
         self.harness.delivery_channel = "codex_tool" if codex_backend else "agent_tool"
         # Codex re-injects the decision context into its own compaction request; every other backend gets it from
@@ -464,6 +468,11 @@ class Workbench(WorkbenchRoutes):
                 prompt += f"\nPublic completion guidance: {initial_guidance}"
             if task_notes:
                 prompt += "\nTask notes:\n" + task_notes
+            extra_turn_items = None
+            if (benchmark and not self.resume
+                    and getattr(self.config.wall_oss, "atom_pareto_tier", None) == "oneturn_vla"
+                    and isinstance(self.harness, Harness) and self.harness.latest is not None):
+                prompt, extra_turn_items = self._oneturn_vla_initial_input(prompt, self.harness.latest)
             home_check = getattr(self.harness, "home_check", None)
             state_aware_hook = self.completion_guidance in {"hook", "both"}
             # Chosen once; wait_benchmark sends exactly this text and wording, and the record below states it.
@@ -589,6 +598,10 @@ class Workbench(WorkbenchRoutes):
             else:
                 self.harness.thread_id = await asyncio.to_thread(self.session.start, self.actor_tools(), instructions)
             self.harness.model_proxy = getattr(self.session, "model_proxy", None)
+            if (self.harness.model_proxy is not None
+                    and getattr(self.config.wall_oss, "atom_finalize_on_call_cap", False)
+                    and type(getattr(self.config.wall_oss, "atom_max_actor_calls", None)) is int):
+                self.harness.model_proxy.admission_call_cap = self.config.wall_oss.atom_max_actor_calls
             # Forced full delivery (design §4.3) for a backend that cannot yet prove what its model still holds;
             # read after start() so a session may settle its delivery mode while starting. Codex: "delta".
             self.harness.context_epoch_volatile = getattr(self.session, "context_delivery", "delta") == "full"
@@ -599,7 +612,7 @@ class Workbench(WorkbenchRoutes):
                     epoch=self.harness._model_context_epoch(), current_action_budget=self.harness.action_budget())
             if not self.harness.accepting:
                 return
-            if self.visual_review_model:
+            if self.visual_review_model and self._backend_kind() != "pure_vla":
                 from ...cortex.session.visual_review import VisualReviewer
                 options = {}
                 if self._evidence_client() == EVIDENCE_CLIENT_RELAY:
@@ -609,7 +622,7 @@ class Workbench(WorkbenchRoutes):
                     if upstream != "actor":
                         options["upstream"] = upstream
                 self.harness.visual_reviewer = VisualReviewer(self._evidence_agent(**options))
-            if self_briefing_at is not None:
+            if self_briefing_at is not None and self._backend_kind() != "pure_vla":
                 # features.self_briefing: one fresh helper turn of the actor model before the first actor turn.
                 from ...cortex.context import self_briefing as briefing
                 agent = self._evidence_agent(model=self.session.model,
@@ -626,7 +639,15 @@ class Workbench(WorkbenchRoutes):
                     return
             # An empty thread has no rollout; start the task once before attaching TUI.
             if not self.resume:
-                await asyncio.to_thread(self.session.run_turn, prompt)
+                if extra_turn_items:
+                    import inspect
+                    sig = inspect.signature(self.session.run_turn)
+                    if "extra_items" in sig.parameters:
+                        await asyncio.to_thread(self.session.run_turn, prompt, extra_items=extra_turn_items)
+                    else:
+                        await asyncio.to_thread(self.session.run_turn, prompt)
+                else:
+                    await asyncio.to_thread(self.session.run_turn, prompt)
             if not self.harness.accepting and not getattr(self.harness, "episode_terminal", None):
                 return
             attach = self._terminal_attach_spec() if getattr(self, 'config', Config()).features.terminal else None
@@ -741,6 +762,41 @@ class Workbench(WorkbenchRoutes):
                     self.store.event("run." + self.status, {"reason": "stop_during_startup"})
             finally:
                 self.starting = False
+
+    def _oneturn_vla_initial_input(self, prompt, observation):
+        """Attach initial observation_id, compact measured arm state, and initial RGB views for 1-turn VLA planning."""
+        from ...cortex.context.self_briefing import _initial_images
+        arms_brief = {}
+        ref = observation.get("robot_state_ref")
+        if ref:
+            try:
+                _, raw_state = self.store.resolve_artifact(ref, allowed_scopes=("actor",))
+                state = json.loads(raw_state)
+                for side, arm in (state.get("arms") or {}).items():
+                    ee = arm.get("ee_pose") or {}
+                    grip = arm.get("gripper") or {}
+                    pos = ee.get("position_m")
+                    opening = grip.get("opening_m")
+                    arms_brief[side] = dict(
+                        position_m=[round(float(v), 4) for v in pos] if isinstance(pos, list) else None,
+                        gripper_opening_m=round(float(opening), 4) if isinstance(opening, (int, float)) else None,
+                    )
+            except Exception:
+                arms_brief = {}
+        obs_id = observation["observation_id"]
+        suffix = (
+            f"\n1-Turn Whole-Task VLA Plan mode (1 LLM call total): initial_observation_id={obs_id}. "
+            + (f"Initial measured arm state: {canonical(arms_brief)}. " if arms_brief else "")
+            + "All initial camera views are attached below — do NOT call robot_observe, task_plan, or geometry_query. "
+            f"Inspect the attached views and immediately call robot_policy_delegate once with observation_id={obs_id} "
+            "(delegation_mode='whole_step', decomposing the full task into 1..6 subtasks via sub_task + subtask_queue); "
+            "the runtime executes the full queue and automatically finalizes the episode."
+        )
+        try:
+            images, _ = _initial_images(self.store, observation)
+        except Exception:
+            images = []
+        return prompt + suffix, images
 
     def _benchmark_name(self):
         """The benchmark the native task prompt names, as the environment's backend declares it (RoboDojo, RoboCasa365,

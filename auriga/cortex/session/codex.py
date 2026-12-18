@@ -1168,13 +1168,16 @@ class CodexSession(AgentSession):
             payload["token_accounting"] = accounting
         self.store.event("codex." + method, payload, correlation, source="codex_app_server")
 
-    def run_turn(self, prompt):
+    def run_turn(self, prompt, *, extra_items=None):
         with self.projection_lock:
             if self.state == "running":
                 raise ValueError("turn_already_active")
             if self.state in ("disconnected", "unknown", "closed"):
                 raise ValueError("session_not_connected")
             prompt = self.presentation.present_text(prompt)
+            items = [dict(type="text", text=prompt)]
+            if extra_items:
+                items.extend(self.presentation.present(extra_items))
             previous = self.state, self.turn_id, self.turn_result, self.active_turn_model
             revision = self.turn_revision
             turn_model, turn_effort = self.model, self.effort
@@ -1184,7 +1187,7 @@ class CodexSession(AgentSession):
             self.turn_result = None
             self.state = "running"
         try:
-            result = self.client.turn_start(self.thread_id, [dict(type="text", text=prompt)],
+            result = self.client.turn_start(self.thread_id, items,
                                             dict(model=turn_model, effort=turn_effort))
         except JsonRpcError as error:
             with self.projection_lock:

@@ -230,7 +230,9 @@ def tool_description(gate, call_budget=2000, monitor_every=64, monitor_streak=1,
                                                         whole_step_narrow_own(atom),
                                                         synergy=synergy_enabled(atom),
                                                         min_takeover=synergy_min_takeover(atom),
-                                                        synergy_v4=synergy_v4_enabled(atom))
+                                                        synergy_v4=synergy_v4_enabled(atom),
+                                                        pareto_tier=pareto_tier(atom),
+                                                        max_actor_calls=pareto_max_actor_calls(atom))
     return MECHANISM
 
 
@@ -258,6 +260,16 @@ def synergy_min_takeover(atom):
 def synergy_v4_enabled(atom):
     """wall_oss.atom_synergy_v4 from an ``atom_settings`` tuple: False when off (no element 13)."""
     return bool(len(atom) > 13 and atom[13])
+
+
+def pareto_tier(atom):
+    """wall_oss.atom_pareto_tier from an ``atom_settings`` tuple: None when unset (no element 14)."""
+    return atom[14] if len(atom) > 14 else None
+
+
+def pareto_max_actor_calls(atom):
+    """wall_oss.atom_max_actor_calls from an ``atom_settings`` tuple: None when unset (no element 15)."""
+    return atom[15] if len(atom) > 15 else None
 
 
 def fixed_budget(gate):
@@ -446,6 +458,9 @@ def atom_settings(settings):
         atom += (False,) * max(0, 11 - len(atom)) + (True, int(getattr(settings, "monitor_min_takeover_steps", 0)))
         if getattr(settings, "atom_synergy_v4", False):
             atom += (True,)
+            tier = getattr(settings, "atom_pareto_tier", None)
+            if tier is not None:
+                atom += (tier, getattr(settings, "atom_max_actor_calls", None))
     return atom
 
 
@@ -477,6 +492,8 @@ def developer_instructions(config):
                                                       whole_step_narrow_own(atom),
                                                       synergy=synergy_enabled(atom),
                                                       min_takeover=synergy_min_takeover(atom),
-                                                      synergy_v4=synergy_v4_enabled(atom))
+                                                      synergy_v4=synergy_v4_enabled(atom),
+                                                      pareto_tier=pareto_tier(atom),
+                                                      max_actor_calls=pareto_max_actor_calls(atom))
     return developer_pickplace_v9(published_budget(settings), monitor_steps(settings),
                                   settings.monitor_takeover_consecutive, settings.call_budget_fraction)

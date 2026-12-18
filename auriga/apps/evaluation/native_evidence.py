@@ -299,6 +299,8 @@ def load_native_evidence(root, manifest, store=None, *, profile="audit", events=
         reader = CodexRawEvidence
     elif kind in AGENT_KINDS:
         reader = AgentRawEvidence
+    elif kind == "pure_vla":
+        return NativeEvidence(log_present=False)
     else:
         raise ValueError("unsupported_agent_backend")
     return reader(root, manifest, store, profile=profile, events=events, require_texts=require_texts).load()

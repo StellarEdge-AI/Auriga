@@ -740,7 +740,7 @@ class WallOssConfig(Section):
     # chat/completions request (monitor_model at monitor_base_url, key read from monitor_key_file) answers normal / done /
     # takeover; the call stops on done or after monitor_takeover_consecutive takeover verdicts in a row.
     monitor_every_chunks: int = option(4, minimum=1, maximum=16)
-    monitor_takeover_consecutive: int = option(1, minimum=1, maximum=20)
+    monitor_takeover_consecutive: int = option(1, minimum=1, maximum=200)
     monitor_model: str = 'gpt-6.1-sol'
     monitor_base_url: str | None = None
     monitor_key_file: str | None = None
@@ -909,6 +909,21 @@ class WallOssConfig(Section):
     # Adaptive high-confidence step budget extension multiplier (1.0 disables; 1.5 extends 144 -> 216 steps once when
     # execution is healthy and episode reserve allows). Omitted at default.
     atom_adaptive_budget_multiplier: float = option(1.0, minimum=1.0, maximum=3.0)
+    # System 2 <-> Action Model Pareto frontier tier (None = default unbounded Synergy behavior):
+    # - 'balanced': moderate LLM budget + whole_step batching;
+    # - 'vla_primary': tight LLM budget prioritizing VLA delegation with short terminal fixes only;
+    # - 'oneturn_vla': 1-turn whole-task VLA plan with initial images injected into Turn 1 + auto-finalization;
+    # - 'pure_vla': 0-token direct Atom L3 closed-loop execution (no LLM thread or relay calls).
+    # Omitted from snapshots at default (OMITTED_DEFAULT_FIELDS).
+    atom_pareto_tier: str | None = option(None, choices=('balanced', 'vla_primary', 'oneturn_vla', 'pure_vla'))
+    # Optional soft per-episode actor LLM-call cap for Pareto tiers (None disables; model.max_completed_responses stays
+    # at the official RoboDojo benchmark limit of 180). Omitted from snapshots at default.
+    atom_max_actor_calls: int | None = option(None, minimum=1, maximum=180)
+    # When True and completed actor LLM calls reach atom_max_actor_calls while native_episode.ended is False, cleanly
+    # advance physics through Harness.execute (stationary hold chunks, plus safe empty-arm return-home in oneturn_vla)
+    # until native_episode.ended == True and close model admission so scoring preserves the true native score without
+    # task_limit penalties. Omitted from snapshots at default.
+    atom_finalize_on_call_cap: bool = False
 
 
 @dataclass(frozen=True)
@@ -1638,7 +1653,10 @@ OMITTED_DEFAULT_FIELDS = {('model', 'route_failover'): None, ('wall_oss', 'atom_
                           ('wall_oss', 'atom_arm_conflict_ratio'): None,
                           ('wall_oss', 'atom_empty_close_retry_max'): None,
                           ('wall_oss', 'atom_empty_close_lift_m'): None,
-                          ('wall_oss', 'atom_adaptive_budget_multiplier'): None}
+                          ('wall_oss', 'atom_adaptive_budget_multiplier'): None,
+                          ('wall_oss', 'atom_pareto_tier'): None,
+                          ('wall_oss', 'atom_max_actor_calls'): None,
+                          ('wall_oss', 'atom_finalize_on_call_cap'): None}
 # What a RoboColiseum policy-config.json keeps at its defaults too (Config.to_dict(keep=...); written by
 # apps/robocoliseum/runner.py and apps/robocoliseum_hosted/episode.py): the gateway's Config.load layers
 # configs/auriga.json and configs/auriga.local.json under that file, so writing these out keeps a host file's storage
@@ -1801,6 +1819,14 @@ class Config(Section):
             raise ConfigError('wall_oss_atom_lock_passive_arm_requires_adapter_atom')
         if self.wall_oss.atom_invalidate_memory_on_manual_action and self.wall_oss.adapter != 'atom':
             raise ConfigError('wall_oss_atom_invalidate_memory_requires_adapter_atom')
+        if self.wall_oss.atom_pareto_tier is not None and self.wall_oss.adapter != 'atom':
+            raise ConfigError('wall_oss_atom_pareto_tier_requires_adapter_atom')
+        if self.wall_oss.atom_pareto_tier == 'pure_vla' and self.wall_oss.gate != 'none':
+            raise ConfigError('wall_oss_atom_pareto_tier_pure_vla_requires_gate_none')
+        if self.wall_oss.atom_max_actor_calls is not None and self.wall_oss.adapter != 'atom':
+            raise ConfigError('wall_oss_atom_max_actor_calls_requires_adapter_atom')
+        if self.wall_oss.atom_finalize_on_call_cap and self.wall_oss.atom_max_actor_calls is None:
+            raise ConfigError('wall_oss_atom_finalize_on_call_cap_requires_atom_max_actor_calls')
         if self.wall_oss.atom_mc_soft_warn_probability is not None:
             if self.wall_oss.atom_mc_min_probability is None:
                 raise ConfigError('atom_mc_soft_warn_probability_requires_atom_mc_min_probability')
@@ -1823,8 +1849,13 @@ class Config(Section):
                 raise ConfigError('wall_oss_monitor_requires_http_base_url')
             if not self.wall_oss.monitor_key_file:
                 raise ConfigError('wall_oss_monitor_requires_key_file')
-        if 0 < self.images.trim_max_inline_images < 24:
-            raise ConfigError('trim_max_inline_images_requires_0_or_at_least_24')
+        min_inline_images = 4 if self.images.trim_mode == 'anchor_preserving' else 24
+        if 0 < self.images.trim_max_inline_images < min_inline_images:
+            raise ConfigError(
+                'trim_max_inline_images_requires_0_or_at_least_4'
+                if min_inline_images == 4
+                else 'trim_max_inline_images_requires_0_or_at_least_24'
+            )
         if self.robocasa != RoboCasaConfig() and self.backend.environment != 'robocasa':
             raise ConfigError('robocasa_settings_require_robocasa_backend')
         if self.robocoliseum != RoboColiseumConfig() and self.backend.environment != 'robocoliseum':

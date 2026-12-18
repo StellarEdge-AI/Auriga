@@ -146,13 +146,19 @@ def _request(args, settings, native_remaining=None, *, _in_queue=False):
         if not synergy_v4:
             raise ValueError("subtask_queue_unavailable_at_this_setting")
     motions = 1 + len(following)
+    pure_vla = getattr(settings, "atom_pareto_tier", None) == "pure_vla"
     fixed = call_budget(settings, native_remaining, motions) if listed else call_budget(settings, native_remaining)
     # At a supervised gate the run fixes the budget from the remaining native budget; a supplied value is ignored.
-    budget = fixed if fixed is not None else args.get("max_policy_steps",
-                                                      min(settings.default_policy_steps, settings.max_policy_steps))
-    bound = settings.call_budget_max_steps * motions if fixed_budget(settings.gate) else settings.max_policy_steps
+    if pure_vla and fixed is None:
+        bound = max(settings.max_policy_steps, settings.call_budget_max_steps)
+        default_pure = min(bound, native_remaining) if isinstance(native_remaining, int) and native_remaining > 0 else bound
+        budget = args.get("max_policy_steps", default_pure)
+    else:
+        budget = fixed if fixed is not None else args.get("max_policy_steps",
+                                                          min(settings.default_policy_steps, settings.max_policy_steps))
+        bound = settings.call_budget_max_steps * motions if fixed_budget(settings.gate) else settings.max_policy_steps
     if type(budget) is not int or not 1 <= budget <= bound:
-        raise ValueError(f"invalid_max_policy_steps: expected integer 1..{settings.max_policy_steps}")
+        raise ValueError(f"invalid_max_policy_steps: expected integer 1..{bound}")
     if requires_instruction(settings.gate) and not (isinstance(args.get("instruction"), str) and args["instruction"].strip()):
         if settings.gate == atom_delegation_gate.GATE_L3L2:
             raise ValueError("instruction_required: write the step in progress as one sentence")
@@ -593,7 +599,7 @@ def run_delegation(harness, args, correlation):
         except KeyError:
             previous = None
         if previous is not None:
-            if fixed_budget(settings.gate):
+            if fixed_budget(settings.gate) or getattr(settings, "atom_pareto_tier", None) == "pure_vla":
                 # The remaining episode budget changes after execution. Replays retain
                 # the original admission's bound while still comparing caller intent.
                 request['max_policy_steps'] = previous['request']['max_policy_steps']
@@ -1555,30 +1561,38 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
                                     )
                             if not swap_adopted:
                                 if active_disp_m < ARM_ARBITRATION_ABORT_ACTIVE_DISP_M:
-                                    # Resolution (c): active arm dead & swap invalid -> abort cleanly at 0 steps.
-                                    arm_arbitration_record = dict(base_arb, resolved_mode="aborted_conflict", **swap_diag)
-                                    harness.store.event("policy_delegation.arm_arbitration", dict(
-                                        delegation_id=delegation_id, **arm_arbitration_record
-                                    ), correlation, source="policy_delegation")
-                                    _discard_pending(pending)
-                                    inferences.append(dict(
-                                        index=index, sim_frame=prediction.get("sim_frame"),
-                                        chunk_length=prediction.get("chunk_length"),
-                                        **({"q_l2": q} if threshold is not None else {}),
-                                        **({"calibrated_confidence": round(p_cal, 6)} if (threshold is not None and calibrated_mode) else {}),
-                                        **({"ode_vel_cv": round(ode_cv, 5)} if ode_cv is not None else {}),
-                                        arm_arbitration=arm_arbitration_record,
-                                        executed_rows=0,
-                                    ))
-                                    final_observation = harness.latest["observation_id"]
-                                    stop = (
-                                        "passive_arm_conflict",
-                                        f"Chunk-0 passive-arm conflict: requested active arm ({active_side}) predicted "
-                                        f"{active_disp_m:.3f} m while passive arm ({passive_side}) predicted "
-                                        f"{passive_disp_m:.3f} m; counterfactual swap unavailable/low-confidence (0 steps spent).",
-                                    )
-                                    break
-                                arm_arbitration_record = dict(base_arb, resolved_mode="kept_locked", **swap_diag)
+                                    if getattr(settings, "atom_pareto_tier", None) == "oneturn_vla":
+                                        # In 1-turn VLA mode there is no follow-up LLM turn; since the passive arm
+                                        # is confirmed NOT holding and caller did not force-lock, unlock bimanual
+                                        # coordination rather than aborting the entire episode at 0 steps.
+                                        lock_passive = False
+                                        arm_arbitration_record = dict(base_arb, resolved_mode="bimanual_unlocked", **swap_diag)
+                                    else:
+                                        # Resolution (c): active arm dead & swap invalid -> abort cleanly at 0 steps.
+                                        arm_arbitration_record = dict(base_arb, resolved_mode="aborted_conflict", **swap_diag)
+                                        harness.store.event("policy_delegation.arm_arbitration", dict(
+                                            delegation_id=delegation_id, **arm_arbitration_record
+                                        ), correlation, source="policy_delegation")
+                                        _discard_pending(pending)
+                                        inferences.append(dict(
+                                            index=index, sim_frame=prediction.get("sim_frame"),
+                                            chunk_length=prediction.get("chunk_length"),
+                                            **({"q_l2": q} if threshold is not None else {}),
+                                            **({"calibrated_confidence": round(p_cal, 6)} if (threshold is not None and calibrated_mode) else {}),
+                                            **({"ode_vel_cv": round(ode_cv, 5)} if ode_cv is not None else {}),
+                                            arm_arbitration=arm_arbitration_record,
+                                            executed_rows=0,
+                                        ))
+                                        final_observation = harness.latest["observation_id"]
+                                        stop = (
+                                            "passive_arm_conflict",
+                                            f"Chunk-0 passive-arm conflict: requested active arm ({active_side}) predicted "
+                                            f"{active_disp_m:.3f} m while passive arm ({passive_side}) predicted "
+                                            f"{passive_disp_m:.3f} m; counterfactual swap unavailable/low-confidence (0 steps spent).",
+                                        )
+                                        break
+                                else:
+                                    arm_arbitration_record = dict(base_arb, resolved_mode="kept_locked", **swap_diag)
                         if arm_arbitration_record is not None:
                             harness.store.event("policy_delegation.arm_arbitration", dict(
                                 delegation_id=delegation_id, **arm_arbitration_record
@@ -1941,9 +1955,20 @@ def _closed_loop(harness, policy, settings, public, task_id, correlation, task_i
                         if fired is not None and fired[0] == "monitor_takeover":
                             stop = fired
                         elif verdict == "takeover":
-                            stop = ("monitor_takeover",
-                                    f"terminal release check judged subgoal incomplete at policy step {steps}: "
-                                    + str(last_mon.get("reason") or "unstable or unseated release"))
+                            if getattr(settings, "atom_pareto_tier", None) == "oneturn_vla":
+                                # In 1-turn VLA mode (monitor_takeover_consecutive=99), do not abort remaining
+                                # queued subtasks on a single terminal takeover verdict; allow at most one
+                                # continuation or advance cleanly as MOTIONS_DONE.
+                                if steps < budget and open_continuations < 1:
+                                    open_continuations += 1
+                                    stop = None
+                                    tracker.begin(ends[motion_index], motion_index + 1, policy_step=steps)
+                                else:
+                                    stop = (MOTIONS_DONE, stop[1] + " (terminal check noted incomplete release; continuing oneturn_vla)")
+                            else:
+                                stop = ("monitor_takeover",
+                                        f"terminal release check judged subgoal incomplete at policy step {steps}: "
+                                        + str(last_mon.get("reason") or "unstable or unseated release"))
                         elif verdict == "normal" and steps < budget and open_continuations < 2:
                             open_continuations += 1
                             stop = None

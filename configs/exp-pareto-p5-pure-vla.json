@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "features": {
+    "actor_payload_profile": "lean_v2",
+    "tool_catalog_profile": "layered_v1",
+    "action_trajectory_delivery": "diagnostic",
+    "task_plan_required": false,
+    "self_briefing": false,
+    "external_perception": false,
+    "lean_projection": true,
+    "lean_projection_k": 1,
+    "lean_projection_block": 2,
+    "lean_compact": true,
+    "wall_oss": true
+  },
+  "model": {
+    "name": "gpt-6.2-sol",
+    "effort": "low",
+    "native_memories": false
+  },
+  "images": {
+    "feedback_policy": "adaptive",
+    "reuse_exact_images": true,
+    "trim_oversized_requests": true,
+    "trim_max_inline_images": 4,
+    "trim_mode": "anchor_preserving"
+  },
+  "storage": {
+    "scene_blob_links": true,
+    "progress_frames": "exposed_only"
+  },
+  "wall_oss": {
+    "adapter": "atom",
+    "gate": "none",
+    "instruction_levels": "l3",
+    "atom_memory": "episode",
+    "atom_pareto_tier": "pure_vla",
+    "call_budget_max_steps": 1400,
+    "call_budget_fraction": 1.0,
+    "replan_steps": 16,
+    "ik_failure_stop_steps": null,
+    "timeout_s": 120.0,
+    "chunk_timeout_s": 120.0
+  }
+}

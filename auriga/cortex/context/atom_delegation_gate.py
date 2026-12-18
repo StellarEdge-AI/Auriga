@@ -1079,7 +1079,69 @@ EXAMPLES_L1_SYNERGY_V4 = [
 ]
 
 
-def _render_synergy_v4(steps, every, streak, fraction, memory, global_task, post_close, min_takeover):
+PARETO_TIER_TOOL_ADDENDUM = {
+    "balanced": (
+        " Pareto tier (balanced): you have a bounded planning budget of {max_calls} LLM call(s) total before the "
+        "runtime automatically finalizes the episode cleanly. Prefer batching multi-item steps into "
+        "robot_policy_delegate (delegation_mode='whole_step' with subtask_queue) and reserve robot_action + "
+        "geometry_query for tight-clearance alignment, insertion, or targeted recovery rather than redundant "
+        "exploratory queries."
+    ),
+    "vla_primary": (
+        " Pareto tier (vla_primary): you have a tight planning budget of {max_calls} LLM call(s) total before the "
+        "runtime automatically finalizes the episode cleanly. Immediately batch multi-step physical execution into "
+        "robot_policy_delegate (delegation_mode='whole_step' with subtask_queue), reserve robot_action strictly for "
+        "short 1..2-step terminal fixes, and avoid redundant exploratory robot_observe, geometry_query, or "
+        "program_run calls."
+    ),
+    "oneturn_vla": (
+        " Pareto tier (oneturn_vla): you have a strict 1-Turn Whole-Task VLA Plan budget ({max_calls} LLM call "
+        "total). The initial camera views, robot state, and observation_id are already supplied in your opening task "
+        "prompt — do NOT call robot_observe, task_plan, geometry_query, or program_run first. In Turn 1, inspect "
+        "the initial cameras and decompose the entire task into a single robot_policy_delegate call "
+        "(delegation_mode='whole_step', using sub_task plus subtask_queue of up to 5 follow-up subtasks = 1..6 "
+        "subtasks covering the full episode); the runtime will execute the entire queue and automatically finalize "
+        "the episode cleanly."
+    ),
+}
+
+PARETO_TIER_DEVELOPER_ADDENDUM = {
+    "balanced": (
+        "- Operating budget (balanced): bounded to {max_calls} LLM call(s) total (with automatic clean episode "
+        "finalization at the cap). Batch multi-step physical execution into robot_policy_delegate (whole_step + "
+        "subtask_queue) and reserve robot_action + geometry_query for tight-clearance alignment, insertion, and "
+        "targeted recovery rather than redundant exploratory queries.\n"
+    ),
+    "vla_primary": (
+        "- Operating budget (vla_primary): tight {max_calls}-call planning budget (with automatic clean episode "
+        "finalization at the cap). Immediately batch multi-step physical execution into robot_policy_delegate "
+        "(delegation_mode='whole_step' + subtask_queue), reserve robot_action strictly for short 1..2-step terminal "
+        "fixes, and avoid redundant exploratory queries.\n"
+    ),
+    "oneturn_vla": (
+        "- Operating budget (oneturn_vla): strict 1-Turn Whole-Task VLA Plan ({max_calls} LLM call total). The "
+        "initial camera views, measured robot state, and observation_id are already supplied in the opening prompt "
+        "— do NOT call robot_observe, task_plan, geometry_query, or program_run first. Immediately inspect the "
+        "provided initial views and emit ONE robot_policy_delegate call (delegation_mode='whole_step', decomposing "
+        "the full task into 1..6 subtasks via sub_task + subtask_queue); the runtime executes the full queue and "
+        "automatically finalizes the episode.\n"
+    ),
+}
+
+
+def _pareto_addenda(pareto_tier, max_actor_calls):
+    if pareto_tier not in PARETO_TIER_TOOL_ADDENDUM:
+        return "", ""
+    default_calls = {"balanced": 26, "vla_primary": 10, "oneturn_vla": 1}[pareto_tier]
+    calls = max_actor_calls if type(max_actor_calls) is int and max_actor_calls > 0 else default_calls
+    return (
+        PARETO_TIER_TOOL_ADDENDUM[pareto_tier].format(max_calls=calls),
+        PARETO_TIER_DEVELOPER_ADDENDUM[pareto_tier].format(max_calls=calls),
+    )
+
+
+def _render_synergy_v4(steps, every, streak, fraction, memory, global_task, post_close, min_takeover,
+                       *, pareto_tier=None, max_actor_calls=None):
     sent_desc = ("the episode's native Global Task (L3)" if global_task == "send"
                  else "L2 + L1 only (Global Task omitted)")
     memory_desc = ("episodic keyframe memory (bounded recent + long-term frames across calls and queued subtasks)."
@@ -1101,12 +1163,14 @@ def _render_synergy_v4(steps, every, streak, fraction, memory, global_task, post
         steps=steps,
     )
     dev_text = SYNERGY_V4_DEVELOPER_TEMPLATE.format(post_close=post_close)
-    return tool_text, dev_text
+    tool_extra, dev_extra = _pareto_addenda(pareto_tier, max_actor_calls)
+    return tool_text + tool_extra, dev_text + dev_extra
 
 
 def tool_description_l1(steps=2000, every=32, streak=1, fraction=0.8, memory="episode", global_task="send",
                         use="every", updates="fixed", post_close=0, min_motions=1, hold=0, whole_step=False,
-                        whole_step_narrow_own=False, synergy=False, min_takeover=0, synergy_v4=False):
+                        whole_step_narrow_own=False, synergy=False, min_takeover=0, synergy_v4=False,
+                        pareto_tier=None, max_actor_calls=None):
     """``every``: policy steps between supervisor checks of a call with an Atom Task (every call at this gate);
     ``global_task``: wall_oss.atom_global_task; ``use``: wall_oss.atom_l1_use; ``updates``:
     wall_oss.atom_level_updates ('gripper': a call carries the motion list of one step); ``post_close``:
@@ -1116,11 +1180,14 @@ def tool_description_l1(steps=2000, every=32, streak=1, fraction=0.8, memory="ep
     wall_oss.atom_l1_whole_step in force (True, with min motions 2, hold items and atom_l1_use = suited:
     WHOLE_STEP_TOOL and the whole-step list rule); ``whole_step_narrow_own``: wall_oss.atom_l1_whole_step_narrow_own
     (True, with whole_step: WHOLE_STEP_NARROW_OWN_TOOL); ``synergy``: wall_oss.atom_synergy; ``synergy_v4``:
-    wall_oss.atom_synergy_v4; the defaults leave the text unchanged."""
+    wall_oss.atom_synergy_v4; ``pareto_tier``: wall_oss.atom_pareto_tier; ``max_actor_calls``:
+    wall_oss.atom_max_actor_calls; the defaults leave the text unchanged."""
     if synergy_v4:
-        return _render_synergy_v4(steps, every, streak, fraction, memory, global_task, post_close, min_takeover)[0]
+        return _render_synergy_v4(steps, every, streak, fraction, memory, global_task, post_close, min_takeover,
+                                  pareto_tier=pareto_tier, max_actor_calls=max_actor_calls)[0]
     if synergy:
-        return _render_synergy(steps, every, streak, fraction, memory, global_task, post_close, min_takeover)[0]
+        tool_text = _render_synergy(steps, every, streak, fraction, memory, global_task, post_close, min_takeover)[0]
+        return tool_text + _pareto_addenda(pareto_tier, max_actor_calls)[0]
     gripper = _l1_gripper(updates)
     min2 = _l1_min2(updates, min_motions, hold)
     whole = _l1_whole(updates, min_motions, hold, _l1_use(use), whole_step)
@@ -1145,11 +1212,14 @@ def tool_description_l1(steps=2000, every=32, streak=1, fraction=0.8, memory="ep
 
 def developer_text_l1(steps=2000, every=32, streak=1, fraction=0.8, memory="episode", global_task="send",
                       use="every", updates="fixed", post_close=0, min_motions=1, hold=0, whole_step=False,
-                      whole_step_narrow_own=False, synergy=False, min_takeover=0, synergy_v4=False):
+                      whole_step_narrow_own=False, synergy=False, min_takeover=0, synergy_v4=False,
+                      pareto_tier=None, max_actor_calls=None):
     if synergy_v4:
-        return _render_synergy_v4(steps, every, streak, fraction, memory, global_task, post_close, min_takeover)[1]
+        return _render_synergy_v4(steps, every, streak, fraction, memory, global_task, post_close, min_takeover,
+                                  pareto_tier=pareto_tier, max_actor_calls=max_actor_calls)[1]
     if synergy:
-        return _render_synergy(steps, every, streak, fraction, memory, global_task, post_close, min_takeover)[1]
+        dev_text = _render_synergy(steps, every, streak, fraction, memory, global_task, post_close, min_takeover)[1]
+        return dev_text + _pareto_addenda(pareto_tier, max_actor_calls)[1]
     gripper = _l1_gripper(updates)
     min2 = _l1_min2(updates, min_motions, hold)
     whole = _l1_whole(updates, min_motions, hold, _l1_use(use), whole_step)
