@@ -189,7 +189,17 @@ class SynergyV4ConfigSchemaAndPromptsTests(unittest.TestCase):
         self.assertEqual(v4_wo.pop("atom_empty_close_retry_max"), 1)
         self.assertEqual(v4_wo.pop("atom_empty_close_lift_m"), 0.035)
         self.assertEqual(v4_wo.pop("atom_adaptive_budget_multiplier"), 1.5)
-        self.assertEqual(v4_wo, v3_doc["wall_oss"])
+        # Supervisor group: a check after every chunk and a single takeover verdict stops the call; the takeover
+        # deferral, adaptive cadence, goal-aware prompt and request overrides stay at their code defaults.
+        v3_wo = dict(v3_doc["wall_oss"])
+        self.assertEqual(v4_wo.pop("atom_l1_monitor_every_chunks"), 1)
+        self.assertEqual(v4_wo.pop("monitor_takeover_consecutive"), 1)
+        for key in ("atom_l1_monitor_every_chunks", "monitor_takeover_consecutive", "monitor_min_takeover_steps",
+                    "monitor_adaptive", "monitor_max_skip_chunks", "monitor_goal_aware",
+                    "monitor_reasoning_effort", "monitor_max_tokens"):
+            self.assertNotIn(key, v4_wo, key)
+            v3_wo.pop(key, None)
+        self.assertEqual(v4_wo, v3_wo)
 
         v4_doc["wall_oss"]["server_url"] = "ws://127.0.0.1:19655"
         v4_doc["wall_oss"]["monitor_base_url"] = "http://127.0.0.1:18890/v1"
@@ -210,7 +220,10 @@ class SynergyV4ConfigSchemaAndPromptsTests(unittest.TestCase):
         atom_v4 = delegation_gate.atom_settings(cfg.wall_oss)
         self.assertFalse(delegation_gate.synergy_v4_enabled(atom_v3))
         self.assertTrue(delegation_gate.synergy_v4_enabled(atom_v4))
-        self.assertEqual(atom_v4[:13], atom_v3)
+        # Elements 0 (policy steps between supervisor checks) and 12 (takeover deferral) follow the supervisor group.
+        self.assertEqual(len(atom_v3), 13)
+        self.assertEqual(atom_v4[1:12], atom_v3[1:12])
+        self.assertEqual((atom_v4[0], atom_v4[12]), (24, 0))
 
     def test_v4_schema_examples_prompts_and_zero_benchmark_task_names(self):
         cfg = Config.from_dict(dict(
