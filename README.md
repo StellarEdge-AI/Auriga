@@ -226,6 +226,8 @@ recorded receipt and final observation. Software integration checks do not estab
 
 The L2 Monte Carlo judge can train on a mix of cached KV and raw Atom requests. Each decision uses the preferred source when available, and new raw records support final-step latent replay. It also supports a pre-execution handoff threshold. [Training and collection guide](services/atom_confidence/README.md)
 
+The [JiL training guide](services/atom_confidence/JIL.zh-CN.md) covers no-KV MC, Self-TD and two-fold TD with optional EMA. The exported scalar L2 checkpoints load through the existing Atom Synergy v4 scorer.
+
 ---
 
 ## Quick Start

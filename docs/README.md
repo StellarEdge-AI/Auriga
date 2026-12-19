@@ -76,6 +76,7 @@ The tables below organize all documentation by topic. Development rules and arch
 | [Atom VLA & MCJudge v3 Training Handoff Guide](development/ATOM_TRAINING_HANDOFF_V3.zh-CN.md) | Root-cause training diagnostics (`segcap` 15.5:1 bundling, `filter_l1_qc` wipeout, 33.5% boundary spillover, `4511` BCE masked-proprio bug, `4473` Refiner bias amplification) and next-generation recipe & checkpoint gating checklist. |
 | [Official Public Task Rules](development/public-task-rules.md) | Verbatim snapshot, prompt injection, and backward compatibility for the 42 official RoboDojo task specifications, and the RoboCasa365 Target50 success-condition catalogue. |
 | [Atom L2 Monte Carlo judge](../services/atom_confidence/README.md) | Frozen expert export, per-decision fallback between cached KV and raw replay, L2 labels, training and pre-execution handoff. |
+| [JiL-style no-KV training](../services/atom_confidence/JIL.zh-CN.md) | Run MC, Self-TD or layout-disjoint two-fold TD with optional EMA and evaluation on true L2 outcomes. |
 | [Default Task Notes](development/task-notes.md) | General manipulation notes injected at startup, versioning, and feature toggles. |
 
 ---

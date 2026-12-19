@@ -52,6 +52,10 @@ write_decision(decision_path, capture, episode_id=episode_id, subtask_id=subtask
 
 ## 训练与推理
 
+使用冻结清单和末步 latent 训练时，参见 [JiL 无 KV 训练指南](JIL.zh-CN.md)。
+`train_jil.py --mode mc` 与 `train.py` 共用 MC 优化步骤，`--mode self` 和 `--mode cross` 提供两种 TD 训练方式。
+各模式可以独立开关 EMA。原 `train.py` 的命令行、混合数据读取和验证频率保持不变。
+
 ### 选择数据读取方式
 
 训练和验证按每条决策选择数据来源，同一清单可以混用两种记录。省略参数或传
