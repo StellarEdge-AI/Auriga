@@ -265,6 +265,7 @@ class GraspSnapConfigCheck(unittest.TestCase):
 
     def test_with_the_synergy_v4_preset(self):
         # configs/atom-synergy-v4.json uses atom_settings elements 9..13 (synergy_v4 = True); grasp snap is element 16.
+        # The preset itself selects grasp snap exec (cap 2 cm, gate 5 cm): "plain" is the preset with it switched off.
         import json
         from pathlib import Path
         from auriga.cortex.context import delegation_gate
@@ -272,7 +273,11 @@ class GraspSnapConfigCheck(unittest.TestCase):
         preset = json.loads((Path(__file__).resolve().parent.parent / "configs/atom-synergy-v4.json").read_text())
         base = dict(preset["wall_oss"], server_url="ws://h:1", monitor_base_url="http://m.invalid/v1",
                     monitor_key_file="/nonexistent/key")
-        plain = Config.from_dict(dict(features=dict(wall_oss=True), wall_oss=base)).wall_oss
+        as_shipped = Config.from_dict(dict(features=dict(wall_oss=True), wall_oss=base)).wall_oss
+        self.assertEqual((as_shipped.fusion_mode, as_shipped.atom_grasp_snap), ("exec", "exec"))
+        self.assertEqual(delegation_gate.grasp_snap(delegation_gate.atom_settings(as_shipped)), (0.02, 0.05))
+        plain = Config.from_dict(dict(features=dict(wall_oss=True),
+                                      wall_oss=dict(base, atom_grasp_snap="off"))).wall_oss
         snap = Config.from_dict(dict(features=dict(wall_oss=True), wall_oss=dict(
             base, atom_grasp_snap="exec", atom_grasp_snap_max_shift_m=0.02, atom_grasp_snap_near_m=0.05))).wall_oss
         a, b = delegation_gate.atom_settings(plain), delegation_gate.atom_settings(snap)

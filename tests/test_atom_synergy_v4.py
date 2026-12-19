@@ -189,6 +189,12 @@ class SynergyV4ConfigSchemaAndPromptsTests(unittest.TestCase):
         self.assertEqual(v4_wo.pop("atom_empty_close_retry_max"), 1)
         self.assertEqual(v4_wo.pop("atom_empty_close_lift_m"), 0.035)
         self.assertEqual(v4_wo.pop("atom_adaptive_budget_multiplier"), 1.5)
+        # Trajectory correction: the brake tail at the policy hand-back is executed, and grasp snap is executed with
+        # shifts of at most 2 cm, only when the policy's grasp row is within 5 cm of the planner's point.
+        self.assertEqual(v4_wo.pop("fusion_mode"), "exec")
+        self.assertEqual(v4_wo.pop("atom_grasp_snap"), "exec")
+        self.assertEqual(v4_wo.pop("atom_grasp_snap_max_shift_m"), 0.02)
+        self.assertEqual(v4_wo.pop("atom_grasp_snap_near_m"), 0.05)
         # Supervisor group: a check after every chunk and a single takeover verdict stops the call; the takeover
         # deferral, adaptive cadence, goal-aware prompt and request overrides stay at their code defaults.
         v3_wo = dict(v3_doc["wall_oss"])
@@ -224,6 +230,9 @@ class SynergyV4ConfigSchemaAndPromptsTests(unittest.TestCase):
         self.assertEqual(len(atom_v3), 13)
         self.assertEqual(atom_v4[1:12], atom_v3[1:12])
         self.assertEqual((atom_v4[0], atom_v4[12]), (24, 0))
+        # Grasp snap of the v4 preset: element 16 = (largest shift m, proximity gate m); absent in v3.
+        self.assertEqual(delegation_gate.grasp_snap(atom_v4), (0.02, 0.05))
+        self.assertIsNone(delegation_gate.grasp_snap(atom_v3))
 
     def test_v4_schema_examples_prompts_and_zero_benchmark_task_names(self):
         cfg = Config.from_dict(dict(
