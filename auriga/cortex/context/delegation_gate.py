@@ -272,6 +272,12 @@ def pareto_max_actor_calls(atom):
     return atom[15] if len(atom) > 15 else None
 
 
+def grasp_snap(atom):
+    """wall_oss.atom_grasp_snap != off, from an ``atom_settings`` tuple: (largest shift m, proximity gate m), else None
+    (no element 16)."""
+    return tuple(atom[16]) if len(atom) > 16 and atom[16] else None
+
+
 def fixed_budget(gate):
     """Whether the run fixes the per-call budget (max_policy_steps is then not published and is ignored)."""
     spec = GATE_SPECS.get(gate)
@@ -461,6 +467,13 @@ def atom_settings(settings):
             tier = getattr(settings, "atom_pareto_tier", None)
             if tier is not None:
                 atom += (tier, getattr(settings, "atom_max_actor_calls", None))
+    if gripper and getattr(settings, "atom_grasp_snap", "off") != "off":
+        # wall_oss.atom_grasp_snap != off adds element 16 (the grasp point fields): (largest shift in metres, proximity
+        # gate in metres, 0 = none), stated in the field help; elements 9..15 are padded with their off values when the
+        # options above are off. Absent otherwise (see grasp_snap).
+        atom += (False, False, False, 0, False, None, None)[max(0, len(atom) - 9):] + (
+            (float(getattr(settings, "atom_grasp_snap_max_shift_m", 0.10)),
+             float(getattr(settings, "atom_grasp_snap_near_m", 0.0))),)
     return atom
 
 
